@@ -37,15 +37,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc private func newDocument(_ sender: Any?) {
+        guard window.attachedSheet == nil else { return }
+        editor.nvim.newDocument()
+    }
+
     @objc private func saveDocument(_ sender: Any?) {
         guard window.attachedSheet == nil else { return }
         editor.nvim.save()
     }
 
-    private func showSavePanel(for buffer: Int) {
+    @objc private func saveDocumentAs(_ sender: Any?) {
+        guard window.attachedSheet == nil else { return }
+        editor.nvim.save(as: true)
+    }
+
+    private func showSavePanel(for target: Neovim.SaveTarget) {
         guard window.attachedSheet == nil else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "Untitled"
+        if target.path.isEmpty {
+            panel.nameFieldStringValue = "Untitled"
+        } else {
+            let source = URL(fileURLWithPath: target.path)
+            panel.directoryURL = source.deletingLastPathComponent()
+            panel.nameFieldStringValue = source.lastPathComponent
+        }
         panel.canCreateDirectories = true
         presentingFilePanel = true
         panel.beginSheetModal(for: window) { [weak self] result in
@@ -54,7 +70,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if result == .OK, let url = panel.url {
                 // NSSavePanel has already requested confirmation for replacement.
                 let replace = FileManager.default.fileExists(atPath: url.path)
-                editor.nvim.saveUntitled(buffer, to: url, replace: replace)
+                editor.nvim.saveAs(target, to: url, replace: replace)
             }
             openFiles([])
         }
@@ -74,10 +90,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 660),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "Vimble"
+        window.title = "vimble"
         window.titlebarAppearsTransparent = true
         window.appearance = NSAppearance(named: .darkAqua)
-        window.contentMinSize = NSSize(width: 360, height: 200)
+        window.contentMinSize = NSSize(width: 360, height: 240)
         window.contentView = editor
         editor.registerForDraggedTypes([.fileURL])
         editor.onDrop = { [weak self] in self?.openFiles($0) }
@@ -93,7 +109,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editor.nvim.onDocument = { [weak self] url, modified in
             guard let window = self?.window else { return }
             window.representedURL = url
-            window.title = url?.lastPathComponent ?? "Vimble"
+            window.title = url?.lastPathComponent ?? "vimble"
             window.isDocumentEdited = modified
         }
         editor.nvim.onSavePanel = { [weak self] in self?.showSavePanel(for: $0) }
@@ -115,7 +131,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func fail(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = "Vimble"
+        alert.messageText = "vimble"
         alert.informativeText = message
         alert.runModal()
         if !editor.nvim.running || finished { NSApp.terminate(nil) }
@@ -125,6 +141,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.terminate(nil)
         return false
     }
+
+    func windowDidBecomeKey(_ notification: Notification) { editor.needsDisplay = true }
+    func windowDidResignKey(_ notification: Notification) { editor.needsDisplay = true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if finished || !editor.nvim.running { return .terminateNow }
@@ -141,17 +160,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.submenu = submenu
             return submenu
         }
-        let app = menu("Vimble")
-        app.addItem(withTitle: "Hide Vimble", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "Quit Vimble", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let app = menu("vimble")
+        app.addItem(withTitle: "About vimble", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide vimble", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Quit vimble", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = menu("File")
+        file.addItem(withTitle: "New", action: #selector(newDocument(_:)), keyEquivalent: "n").target = self
         file.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o").target = self
         file.addItem(withTitle: "Save", action: #selector(saveDocument(_:)), keyEquivalent: "s").target = self
+        file.addItem(withTitle: "Save As…", action: #selector(saveDocumentAs(_:)), keyEquivalent: "S").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = menu("Edit")
-        edit.addItem(withTitle: "Copy", action: #selector(EditorView.copySelection(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "Paste", action: #selector(EditorView.pasteClipboard(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Undo", action: #selector(EditorView.undo(_:)), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: #selector(EditorView.redo(_:)), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+        let view = menu("View")
+        view.addItem(withTitle: "Increase Font Size", action: #selector(EditorView.larger(_:)), keyEquivalent: "+")
+        view.addItem(withTitle: "Decrease Font Size", action: #selector(EditorView.smaller(_:)), keyEquivalent: "-")
+        view.addItem(withTitle: "Actual Size", action: #selector(EditorView.actualSize(_:)), keyEquivalent: "0")
         let window = menu("Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")

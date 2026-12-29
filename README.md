@@ -1,46 +1,76 @@
-# Vimble
+<p align="center"><img src="Resources/vimble.png" alt="" width="112"></p>
 
-A single-window macOS front end for Neovim, written in Swift and AppKit.
-Vimble launches the local `nvim --embed` process and renders Neovim's composite
-grid in a native view. It reads your usual Neovim configuration and sets
-`vim.g.vimble` to true before startup.
+# vimble 0.1
 
-## Run locally
+vimble is a single-window macOS editor built with Swift and AppKit. It runs your
+installed Neovim with `nvim --embed`, draws the editor in a native view, and
+uses Finder, the macOS clipboard, and standard file dialogs.
 
-Use macOS 14 or newer, Swift 6, and a recent Neovim. This build was tested with
-Swift 6.2.4 and Neovim 0.13.0. Vimble looks for `nvim` on PATH and in the
-standard Homebrew directories. There are no external Swift dependencies.
+## Build and run
+
+Use macOS 14 or newer, Swift 6, and a recent Neovim. Tested on Apple silicon
+with Swift 6.2.4 and Neovim 0.13.0. vimble looks for `nvim` on PATH and in
+`/opt/homebrew/bin` and `/usr/local/bin`. There are no external Swift dependencies.
 
 ```sh
+# If Neovim is missing
+brew install neovim
+
+# From the project directory
 make run
 ```
 
-This builds and opens `.build/Vimble.app`. The app is ad hoc signed for local
-development. Use `make app` to build without launching or `swift run Vimble README.md`
-to open a file from the command line. To work in Xcode, open `Package.swift`.
+`make app` builds an ad hoc signed app at `.build/vimble.app` without launching
+it. You can copy that app to Applications for everyday use. Quit a running copy
+before opening a new build. To open a file from the command line, run
+`swift run vimble README.md`. To work in Xcode, open `Package.swift`.
 
-## Try it
+## Files and shortcuts
 
-- Press `i` to type, then Escape to return to Normal mode.
-- Select text with the mouse or Visual mode and press ⌘C. Vimble reads the
-  selected text directly, leaving your yank registers and selection intact.
-- Press ⌘V to paste plain text using Neovim's paste API.
-- In Finder, choose **Open With → Vimble** for text or source files. Launch the
-  app bundle once with `make run` to register it. The default editor stays unchanged.
-- Drop files onto the editor or press ⌘O to choose one or more files. The first
-  file becomes active. Use `:ls`, `:bnext`, and `:bprevious` to navigate buffers.
-  Opening another file keeps unsaved edits in the original buffer.
-- Press ⌘S to write the current file through Neovim. For an unnamed buffer,
-  choose a path in the macOS Save sheet. The title bar tracks the current file
-  and its edited state, including changes made with `:edit` and `:write`.
-- Use `:q` to close the current Neovim window. ⌘W and ⌘Q request `:confirm qall`
-  for the whole session. Respond to any unsaved changes prompt inside Neovim.
+Choose **Open With → vimble** in Finder, drop files onto the window, or use
+the File menu. The first file becomes active. Other files stay in Neovim
+buffers, including unsaved edits. Use `:ls`, `:bnext`, and `:bprevious` to navigate.
 
-## Development
+| Shortcut | Action |
+| --- | --- |
+| ⌘N | Start an untitled buffer in this window |
+| ⌘O | Choose one or more files |
+| ⌘S | Write through Neovim, choosing a name for a new file |
+| ⇧⌘S | Save As and continue editing the new file |
+| ⌘A | Select the whole buffer in Visual Line mode |
+| ⌘X / ⌘C | Cut or copy a Visual selection to the macOS clipboard |
+| ⌘V | Paste plain text at the cursor or replace the selection |
+| ⌘Z / ⇧⌘Z | Undo or redo with Neovim’s undo history |
+| ⌘+ or ⌘= / ⌘− | Increase or decrease the font by one point |
+| ⌘0 | Reset the font to 15 points |
+| ⌘W / ⌘Q | Close the single window and quit after confirming unsaved changes |
 
-Run `make test` for the MessagePack, grid, and file-drop pasteboard tests, plus
-editing and file integration tests using `nvim --clean`. The Makefile handles the Swift Testing
-framework location in the standalone Command Line Tools.
+Use `i` to type and Escape to return to Normal mode. Copy and Cut preserve
+your Vim yank registers. Use `:q` to close just the current Neovim split.
+Quit prompts appear inside the editor. vimble remembers the window frame
+and font size (9–32 points) between launches.
 
-The UI currently targets basic keyboard and mouse editing. Complex input methods,
-full font and highlight customization, and native tabs are outside this first build.
+## Configuration
+
+vimble loads your usual Neovim configuration and sets `vim.g.vimble` before
+startup. You can use this in your existing `init.lua` for GUI-only preferences.
+
+```lua
+if vim.g.vimble then
+  vim.opt.mouse = "a"
+end
+```
+
+Your colorscheme supplies the grid colors. vimble uses the macOS monospaced
+system font. The renderer supports a single composite grid and basic marked
+text composition. Some advanced input methods and highlight styles may differ
+from a terminal.
+
+## Tests
+
+Run `make test`. The Makefile locates Swift Testing in the standalone Command
+Line Tools. Tests cover the MessagePack stream, grid, file-drop pasteboard,
+font preferences, text composition, clipboard edits, new files, saving, and
+quit cancellation. Most sessions use `nvim --clean -n`. The large-file test
+loads a temporary configuration, plugins and custom mappings in isolated
+directories. Normal launches respect your Neovim swap and recovery settings.

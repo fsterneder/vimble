@@ -1,12 +1,24 @@
-APP := .build/Vimble.app
+APP := .build/vimble.app
 
 .PHONY: app run test
-app:
+app: .build/vimble.icns
 	swift build -c release
-	mkdir -p "$(APP)/Contents/MacOS"
+	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp Info.plist "$(APP)/Contents/"
-	install -m 755 .build/release/Vimble "$(APP)/Contents/MacOS/Vimble"
+	cp .build/vimble.icns "$(APP)/Contents/Resources/"
+	install -m 755 .build/release/vimble "$(APP)/Contents/MacOS/vimble"
 	codesign --force --sign - "$(APP)"
+	# In-place updates leave the directory timestamp unchanged, so Finder can cache an old icon.
+	touch "$(APP)"
+
+.build/vimble.icns: Resources/vimble.png
+	mkdir -p .build/vimble.iconset
+	@set -e; for size in 16 32 128 256 512; do \
+		base=".build/vimble.iconset/icon_$${size}x$${size}"; \
+		sips -Z $$size "$<" --out "$$base.png" >/dev/null; \
+		sips -Z $$((size * 2)) "$<" --out "$$base@2x.png" >/dev/null; \
+	done
+	iconutil -c icns .build/vimble.iconset -o "$@"
 
 run: app
 	open "$(APP)"

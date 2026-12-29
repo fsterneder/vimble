@@ -2,8 +2,9 @@
 import PackageDescription
 
 let package = Package(
-    name: "Vimble",
+    name: "vimble",
     platforms: [.macOS(.v14)],
+    products: [.executable(name: "vimble", targets: ["Vimble"])],
     targets: [
         .executableTarget(name: "Vimble"),
         .testTarget(name: "VimbleTests", dependencies: ["Vimble"])

@@ -2,7 +2,11 @@ import Foundation
 
 @MainActor
 final class Neovim {
-    private enum Request { case attach, quit, copy, observe, open, save, saveAs }
+    private enum Request { case attach, quit, copy, observe, open, save, saveAs, edit }
+    struct SaveTarget: Equatable {
+        let buffer: Int
+        let path: String
+    }
     private var nextID = 0
     private var pending: [Int: Request] = [:]
     private let process = Process()
@@ -11,33 +15,34 @@ final class Neovim {
     private var grid = Grid()
     private var requestedSize: GridSize?
     private var closing = false
-    private var copying = false
     var onCopy: (String) -> Void = { _ in }
     private(set) var ready = false
     var onReady: () -> Void = {}
     var onDocument: (URL?, Bool) -> Void = { _, _ in }
-    var onSavePanel: (Int) -> Void = { _ in }
+    var onSavePanel: (SaveTarget) -> Void = { _ in }
     var onFrame: (Grid) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
     var onExit: (Int32) -> Void = { _ in }
     var running: Bool { process.isRunning }
 
-    func start(size: GridSize, files: [String] = [], clean: Bool = false) throws {
-        var env = ProcessInfo.processInfo.environment
+    func start(size: GridSize, files: [String] = [], clean: Bool = false,
+               environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        var env = environment
         let paths = (env["PATH"] ?? "").split(separator: ":").map(String.init)
             + ["/opt/homebrew/bin", "/usr/local/bin"]
         env["PATH"] = paths.joined(separator: ":")
         guard let executable = paths.map({ $0 + "/nvim" }).first(where: FileManager.default.isExecutableFile) else {
             throw NSError(domain: "Vimble", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Neovim was not found. Install it with brew install neovim, then reopen Vimble."
+                NSLocalizedDescriptionKey: "Neovim was not found. Install it with brew install neovim, then reopen vimble."
             ])
         }
 
         let output = Pipe()
         process.environment = env
         process.executableURL = URL(fileURLWithPath: executable)
+        // Parallel test instances would otherwise share the swap file for [No Name].
         process.arguments = ["--embed", "--cmd", "let g:vimble = v:true"]
-            + (clean ? ["--clean"] : []) + ["--"] + files
+            + (clean ? ["--clean", "-n"] : []) + ["--"] + files
         if FileManager.default.currentDirectoryPath == "/" {
             process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         }
@@ -101,15 +106,15 @@ final class Neovim {
                     closing = false
                     continue
                 }
-                if request == .copy { copying = false }
                 if frame[2] != .null {
                     onError(frame[2].items.last?.text ?? "Neovim could not complete the request.")
                 } else if request == .attach {
                     observeDocument()
                 } else if request == .copy, let text = frame[3].text {
                     onCopy(text)
-                } else if request == .save, let buffer = frame[3].number {
-                    onSavePanel(buffer)
+                } else if request == .save, let buffer = frame[3].fields["buffer"]?.number,
+                          let path = frame[3].fields["path"]?.text {
+                    onSavePanel(SaveTarget(buffer: buffer, path: path))
                 }
             } else if frame.count == 3, frame[1] == .string("vimble_document") {
                 let args = frame[2].items
@@ -183,41 +188,87 @@ final class Neovim {
         send("nvim_exec_lua", [.string(script), .array([.array(paths)])], id: .open)
     }
 
-    func save() {
-        guard !pending.values.contains(.save) else { return }
-        let script = #"""
-        if vim.bo.buftype == '' and vim.api.nvim_buf_get_name(0) == '' then
-          return vim.api.nvim_get_current_buf()
-        end
-        vim.cmd.write()
-        """#
-        send("nvim_exec_lua", [.string(script), .array([])], id: .save)
+    func newDocument() {
+        send("nvim_cmd", [.map(["cmd": .string("enew"), "mods": .map(["hide": .bool(true)])]), .map([:])], id: .open)
     }
 
-    func saveUntitled(_ buffer: Int, to url: URL, replace: Bool) {
+    func save(as choosePath: Bool = false) {
+        guard !pending.values.contains(.save) else { return }
+        let script = #"""
+        local path = vim.api.nvim_buf_get_name(0)
+        if vim.bo.buftype == '' and (... or path == '') then
+          return {buffer = vim.api.nvim_get_current_buf(), path = path}
+        end
+        if ... then error('Save As requires a file buffer.') end
+        vim.cmd.write()
+        """#
+        send("nvim_exec_lua", [.string(script), .array([.bool(choosePath)])], id: .save)
+    }
+
+    func saveAs(_ target: SaveTarget, to url: URL, replace: Bool) {
         // A plugin or an external open event can switch buffers during the sheet.
         let script = #"""
-        local buffer, path, replace = ...
-        if vim.api.nvim_get_current_buf() ~= buffer or vim.api.nvim_buf_get_name(0) ~= '' then
+        local buffer, original, path, replace = ...
+        if vim.api.nvim_get_current_buf() ~= buffer or vim.api.nvim_buf_get_name(0) ~= original then
           error('The active document changed. Please save again.')
         end
+        if path == original then return vim.cmd.write() end
         vim.api.nvim_cmd({cmd='saveas', args={path}, bang=replace,
                           magic={file=false, bar=false}}, {})
         """#
-        send("nvim_exec_lua", [.string(script), .array([.int(buffer), .string(url.path), .bool(replace)])], id: .saveAs)
+        let args: [Value] = [.int(target.buffer), .string(target.path), .string(url.path), .bool(replace)]
+        send("nvim_exec_lua", [.string(script), .array(args)], id: .saveAs)
     }
 
-    func copySelection() {
-        guard !copying, running else { return }
-        copying = true
-        // Read the region without yanking, so Vim's registers are untouched.
+    func copySelection(cut: Bool = false) {
+        // Read the region without yanking. Delete into the black hole register
+        // so Cut also leaves the user's unnamed and numbered registers alone.
         let script = #"""
         local f, mode = vim.fn, vim.fn.mode()
         if mode ~= 'v' and mode ~= 'V' and mode ~= string.char(22) then return end
         local lines = f.getregion(f.getpos('v'), f.getpos('.'), {type = mode})
+        if ... then
+          if not vim.bo.modifiable then error('This buffer cannot be edited.') end
+          vim.cmd.normal({args={'"_d'}, bang=true})
+        end
         return table.concat(lines, '\n') .. (mode == 'V' and '\n' or '')
         """#
-        send("nvim_exec_lua", [.string(script), .array([])], id: .copy)
+        send("nvim_exec_lua", [.string(script), .array([.bool(cut)])], id: .copy)
+    }
+
+    enum Edit: String { case selectAll, undo, redo }
+
+    func edit(_ action: Edit) {
+        // Do not feed mapped commands into a terminal, prompt or pending operator.
+        // For Insert mode, restore the typing position when redoing an edit.
+        let script = #"""
+        local action, mode = ..., vim.fn.mode()
+        local inserting = mode == 'i' or mode == 'R'
+        local visual = mode == 'v' or mode == 'V' or mode == string.char(22)
+        if not (mode == 'n' or inserting or visual) then return end
+        local keys = visual and '<Esc>' or ''
+        if action == 'selectAll' then
+          keys = (inserting and '<Esc>' or keys) .. 'ggVG'
+        elseif inserting then
+          if action == 'undo' then
+            local position = vim.api.nvim_win_get_cursor(0)
+            vim.cmd('silent undo')
+            vim.b.vimble_redo_cursor = {vim.fn.undotree().seq_cur, position}
+          else
+            local saved, seq = vim.b.vimble_redo_cursor, vim.fn.undotree().seq_cur
+            vim.cmd('silent redo')
+            if saved and saved[1] == seq and seq ~= vim.fn.undotree().seq_cur then
+              vim.api.nvim_win_set_cursor(0, saved[2])
+            end
+            vim.b.vimble_redo_cursor = nil
+          end
+          return
+        else
+          keys = keys .. (action == 'undo' and 'u' or '<C-R>')
+        end
+        vim.api.nvim_feedkeys(vim.keycode(keys), 'n', false)
+        """#
+        send("nvim_exec_lua", [.string(script), .array([.string(action.rawValue)])], id: .edit)
     }
 
     func mouse(_ button: String, _ action: String, row: Int, column: Int) {

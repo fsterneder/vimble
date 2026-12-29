@@ -64,14 +64,14 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     try await eventually { nvim.ready && grid.size == initial }
     nvim.key("iHello <LT>λ")
     try await eventually { grid.mode == "insert" && grid.lines[0].map(\.text).joined().hasPrefix("Hello <λ") }
-    nvim.paste(" Vimble\n界")
+    nvim.paste(" vimble\n界")
     try await eventually { grid.lines[1][0].text == "界" }
     #expect(grid.lines[1][1].text.isEmpty)
     nvim.key("<Esc>")
     let resized = GridSize(columns: 96, rows: 28)
     nvim.resize(resized)
     try await eventually { grid.mode == "normal" && grid.size == resized }
-    #expect(grid.lines[0].map(\.text).joined().hasPrefix("Hello <λ Vimble"))
+    #expect(grid.lines[0].map(\.text).joined().hasPrefix("Hello <λ vimble"))
     nvim.key("gg0ve")
     try await eventually { grid.mode.hasPrefix("visual") }
     nvim.copySelection()
@@ -101,7 +101,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     let nvim = Neovim()
     var name: String?
     var modified = false
-    var buffer: Int?
+    var buffer: Neovim.SaveTarget?
     var errors = [String]()
     var grid = Grid()
     nvim.onDocument = { url, dirty in name = url?.lastPathComponent; modified = dirty }
@@ -116,7 +116,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.save()
     try await eventually { buffer != nil }
     let draft = try #require(buffer)
-    nvim.saveUntitled(draft, to: saved, replace: false)
+    nvim.saveAs(draft, to: saved, replace: false)
     try await eventually { name == saved.lastPathComponent && !modified }
     #expect(try String(contentsOf: saved, encoding: .utf8) == "Draft\n")
     nvim.key("<Esc>:set nohidden<CR>")
@@ -150,4 +150,181 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     pasteboard.clearContents()
     pasteboard.setString("not a file", forType: .string)
     #expect(EditorView.fileURLs(from: pasteboard).isEmpty)
+}
+
+@Test @MainActor func fontControls() throws {
+    let suite = "vimble.test.\(UUID().uuidString)"
+    let prefs = try #require(UserDefaults(suiteName: suite))
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let view = EditorView(preferences: prefs)
+    view.setFrameSize(NSSize(width: 1000, height: 660))
+    let original = view.gridSize
+    view.larger(nil)
+    #expect(view.font.pointSize == 16)
+    #expect(view.gridSize.columns < original.columns)
+    #expect(view.gridSize.rows < original.rows)
+    let reopened = EditorView(preferences: prefs)
+    #expect(reopened.font.pointSize == 16)
+    for _ in 0..<40 { reopened.smaller(nil) }
+    #expect(reopened.font.pointSize == 9)
+    for _ in 0..<40 { reopened.larger(nil) }
+    #expect(reopened.font.pointSize == 32)
+    reopened.actualSize(nil)
+    #expect(EditorView(preferences: prefs).font.pointSize == 15)
+}
+
+@Test @MainActor func editingShortcuts() async throws {
+    let nvim = Neovim()
+    var grid = Grid()
+    var copied: String?
+    nvim.onFrame = { grid = $0 }
+    nvim.onCopy = { copied = $0 }
+    nvim.onError = { Issue.record("Editing error: \($0)") }
+    try nvim.start(size: GridSize(columns: 80, rows: 24), clean: true)
+    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    try await eventually { nvim.ready && !grid.lines.isEmpty }
+    func firstLine() -> String { grid.lines[0].map(\.text).joined().trimmingCharacters(in: .whitespaces) }
+    nvim.key("iGrüße")
+    try await eventually { firstLine() == "Grüße" }
+    nvim.edit(.undo)
+    try await eventually { firstLine().isEmpty && grid.mode == "insert" }
+    nvim.edit(.redo)
+    try await eventually { firstLine() == "Grüße" && grid.mode == "insert" }
+    nvim.key("<CR>東京")
+    try await eventually { grid.lines[1][0].text == "東" }
+    nvim.edit(.selectAll)
+    try await eventually { grid.mode.hasPrefix("visual") }
+    nvim.copySelection(cut: true)
+    try await eventually { copied != nil && firstLine().isEmpty }
+    #expect(copied == "Grüße\n東京\n")
+    nvim.edit(.undo)
+    try await eventually { firstLine() == "Grüße" && grid.lines[1][0].text == "東" }
+    nvim.edit(.redo)
+    try await eventually { firstLine().isEmpty }
+    nvim.key("iOne Two<Esc>0ve")
+    try await eventually { grid.mode.hasPrefix("visual") }
+    copied = nil
+    nvim.copySelection(cut: true)
+    try await eventually { copied == "One" && firstLine() == "Two" }
+}
+
+@Test @MainActor func newAndSaveAs() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let original = root.appendingPathComponent("source.txt")
+    let copy = root.appendingPathComponent("copy | #% λ.txt")
+    try "Original\n".write(to: original, atomically: true, encoding: .utf8)
+    let nvim = Neovim()
+    var active: URL?
+    var modified = false
+    var target: Neovim.SaveTarget?
+    var grid = Grid()
+    var error: String?
+    nvim.onSavePanel = { target = $0 }
+    nvim.onDocument = { active = $0; modified = $1 }
+    nvim.onError = { error = $0 }
+    nvim.onFrame = { grid = $0 }
+    try nvim.start(size: GridSize(columns: 96, rows: 24), files: [original.path], clean: true)
+    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    try await eventually { active?.lastPathComponent == original.lastPathComponent }
+    nvim.key("A edited<Esc>")
+    try await eventually { modified }
+    nvim.save(as: true)
+    try await eventually { target != nil }
+    let source = try #require(target)
+    #expect(source.path.hasSuffix("/source.txt"))
+    nvim.saveAs(source, to: copy, replace: false)
+    try await eventually { active?.lastPathComponent == copy.lastPathComponent && !modified }
+    #expect(try String(contentsOf: original, encoding: .utf8) == "Original\n")
+    #expect(try String(contentsOf: copy, encoding: .utf8) == "Original edited\n")
+    nvim.key("A again<Esc>")
+    try await eventually { modified }
+    nvim.newDocument()
+    try await eventually { active == nil && !modified }
+    nvim.key("iUnsaved<Esc>")
+    try await eventually { modified }
+    #expect(error == nil)
+    nvim.saveAs(source, to: original, replace: true)
+    try await eventually { error?.contains("active document changed") == true }
+    #expect(try String(contentsOf: original, encoding: .utf8) == "Original\n")
+    nvim.requestQuit()
+    func prompted() -> Bool { grid.lines.contains { $0.map(\.text).joined().contains("ancel") } }
+    try await eventually { prompted() }
+    nvim.key("c")
+    try await eventually { !prompted() }
+    #expect(nvim.running)
+    nvim.open([copy])
+    try await eventually { active?.lastPathComponent == copy.lastPathComponent && modified }
+    try await eventually { grid.lines[0].map(\.text).joined().hasPrefix("Original edited again") }
+}
+
+@Test @MainActor func composedInput() async throws {
+    let view = EditorView()
+    let nvim = view.nvim
+    var grid = Grid()
+    nvim.onFrame = { grid = $0; view.displayFrame($0) }
+    defer { nvim.onFrame = { _ in } }
+    try nvim.start(size: GridSize(columns: 90, rows: 26), clean: true)
+    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    try await eventually { nvim.ready }
+    nvim.key("i")
+    try await eventually { grid.mode == "insert" }
+    let none = NSRange(location: NSNotFound, length: 0)
+    view.setMarkedText("´", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+    #expect(view.hasMarkedText())
+    #expect(grid.lines[0][0].text == " ")
+    view.insertText(NSAttributedString(string: "é β <Esc> 日本"), replacementRange: none)
+    #expect(!view.hasMarkedText())
+    try await eventually { grid.lines[0].map(\.text).joined().hasPrefix("é β <Esc> 日本") }
+    #expect(grid.mode == "insert")
+}
+
+@Test @MainActor func configuredLargeFile() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let config = root.appendingPathComponent("config/nvim")
+    let plugins = config.appendingPathComponent("plugin")
+    try fm.createDirectory(at: plugins, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    var env = ProcessInfo.processInfo.environment
+    env["HOME"] = root.path
+    for key in ["CONFIG", "STATE", "CACHE", "DATA"] {
+        env["XDG_\(key)_HOME"] = root.appendingPathComponent(key.lowercased()).path
+    }
+    for key in ["NVIM_APPNAME", "VIMINIT", "EXINIT", "VIMRUNTIME", "NVIM"] { env[key] = nil }
+    let initLua = """
+    assert(vim.g.vimble)
+    vim.o.swapfile = false
+    vim.o.shadafile = 'NONE'
+    vim.o.number = true
+    vim.o.hidden = false
+    vim.cmd.colorscheme('habamax')
+    vim.cmd.packadd('cfilter')
+    vim.cmd.packadd('justify')
+    vim.keymap.set('n', 'u', 'G')
+    """
+    try initLua.write(to: config.appendingPathComponent("init.lua"), atomically: true, encoding: .utf8)
+    let plugin = "vim.keymap.set('n', 'Q', 'G')"
+    try plugin.write(to: plugins.appendingPathComponent("fixture.lua"), atomically: true, encoding: .utf8)
+    let file = root.appendingPathComponent("long.txt")
+    let contents = String(repeating: "Large buffer with UTF-8 characters, Grüße and café.\n", count: 100_000) + "Last row\n"
+    try contents.write(to: file, atomically: true, encoding: .utf8)
+    let nvim = Neovim()
+    var grid = Grid()
+    nvim.onFrame = { grid = $0 }
+    nvim.onError = { Issue.record("Startup error: \($0)") }
+    try nvim.start(size: GridSize(columns: 100, rows: 30), files: [file.path], environment: env)
+    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    try await eventually { nvim.ready && !grid.lines.isEmpty }
+    func line(_ row: Int) -> String { grid.lines[row].map(\.text).joined() }
+    try await eventually { line(0).contains("1 Large buffer") }
+    nvim.key("Q")
+    try await eventually { grid.lines.indices.contains { line($0).contains("100001 Last row") } }
+    nvim.key("ggA!<Esc>")
+    try await eventually { line(0).contains("café.!") }
+    nvim.edit(.undo)
+    try await eventually { line(0).contains("café. ") }
+    nvim.requestQuit()
+    try await eventually { !nvim.running }
 }

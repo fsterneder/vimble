@@ -3,11 +3,60 @@ import AppKit
 final class EditorView: NSView {
     let nvim = Neovim()
     private var grid = Grid()
-    private let inset = NSPoint(x: 16, y: 12)
-    private let font = NSFont.monospacedSystemFont(ofSize: 15, weight: .regular)
-    private lazy var width = ("M" as NSString).size(withAttributes: [.font: font]).width
-    private lazy var height = ceil(font.ascender - font.descender + font.leading + 5)
+    private let preferences: UserDefaults
+    private static let sizeKey = "EditorFontSize"
+    private static let defaultSize = 15
+    private(set) var font: NSFont
+    private var width: CGFloat
+    private var height: CGFloat
+    private var inset: NSPoint {
+        // Split leftover space evenly instead of leaving a gap along one edge.
+        NSPoint(x: 18 + floor(max(0, bounds.width - 36).truncatingRemainder(dividingBy: width) / 2),
+                y: 10 + floor(max(0, bounds.height - 20).truncatingRemainder(dividingBy: height) / 2))
+    }
+
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        let saved = preferences.integer(forKey: Self.sizeKey)
+        let size = (9...32).contains(saved) ? saved : Self.defaultSize
+        let face = NSFont.monospacedSystemFont(ofSize: CGFloat(size), weight: .regular)
+        font = face
+        (width, height) = Self.metrics(face)
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError("EditorView is created programmatically") }
+
+    private static func metrics(_ face: NSFont) -> (CGFloat, CGFloat) {
+        let advance = ("M" as NSString).size(withAttributes: [.font: face]).width
+        return (advance, ceil(face.ascender - face.descender + face.leading + face.pointSize * 0.26))
+    }
+
+    private func setFontSize(_ size: Int) {
+        guard (9...32).contains(size), size != Int(font.pointSize) else { return }
+        preferences.set(size, forKey: Self.sizeKey)
+        font = .monospacedSystemFont(ofSize: CGFloat(size), weight: .regular)
+        (width, height) = Self.metrics(font)
+        scrollRemainder = 0
+        nvim.resize(gridSize)
+        needsDisplay = true
+    }
+
+    @objc func larger(_ sender: Any?) { setFontSize(Int(font.pointSize) + 1) }
+    @objc func smaller(_ sender: Any?) { setFontSize(Int(font.pointSize) - 1) }
+    @objc func actualSize(_ sender: Any?) { setFontSize(Self.defaultSize) }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if modifiers == .command, event.charactersIgnoringModifiers == "=" {
+            larger(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
     private var scrollRemainder: CGFloat = 0
+    private var composition = ""
+    private var compositionSelection = NSRange(location: 0, length: 0)
     var onDrop: ([URL]) -> Void = { _ in }
     private var acceptingDrop = false {
         didSet { needsDisplay = true }
@@ -39,8 +88,8 @@ final class EditorView: NSView {
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     var gridSize: GridSize {
-        GridSize(columns: max(12, Int((bounds.width - 2 * inset.x) / width)),
-                 rows: max(4, Int((bounds.height - 2 * inset.y) / height)))
+        GridSize(columns: max(12, Int((bounds.width - 36) / width)),
+                 rows: max(4, Int((bounds.height - 20) / height)))
     }
 
     override func layout() {
@@ -82,6 +131,7 @@ final class EditorView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let inset = self.inset
         defer {
             if acceptingDrop {
                 NSColor.controlAccentColor.setStroke()
@@ -129,6 +179,19 @@ final class EditorView: NSView {
         var rect = NSRect(x: inset.x + CGFloat(col) * width, y: inset.y + CGFloat(row) * height,
                           width: wide ? 2 * width : width, height: height)
         let ink = NSColor(rgb: grid.foreground)
+        if hasMarkedText() {
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: ink, .backgroundColor: background,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ]
+            (composition as NSString).draw(at: NSPoint(x: rect.minX, y: rect.minY + offset), withAttributes: attributes)
+            return
+        }
+        if window?.isKeyWindow != true {
+            ink.withAlphaComponent(0.65).setStroke()
+            NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)).stroke()
+            return
+        }
         ink.setFill()
         switch grid.cursorShape {
         case "vertical": rect.size.width = 2
@@ -152,6 +215,12 @@ final class EditorView: NSView {
             115: "Home", 119: "End", 116: "PageUp", 121: "PageDown",
             123: "Left", 124: "Right", 125: "Down", 126: "Up"
         ]
+        // Let the active macOS input source compose accents and multikey text.
+        // Keep Vim motions, control chords and navigation keys on the raw path.
+        let enteringText = ["insert", "replace", "cmdline_normal", "cmdline_insert", "cmdline_replace"].contains(grid.mode)
+        if hasMarkedText() || (enteringText && !flags.contains(.control) && special[event.keyCode] == nil) {
+            if inputContext?.handleEvent(event) == true { return }
+        }
         if let key = special[event.keyCode] {
             var mods = flags.contains(.control) ? "C-" : ""
             if flags.contains(.option) { mods += "M-" }
@@ -160,15 +229,17 @@ final class EditorView: NSView {
         } else if flags.contains(.control), let text = event.charactersIgnoringModifiers, !text.isEmpty {
             nvim.key("<C-\(text)>")
         } else if let text = event.characters, !text.isEmpty {
-            nvim.key(text.replacingOccurrences(of: "<", with: "<LT>"))
+            insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
     }
 
-    @objc func copySelection(_ sender: Any?) {
-        nvim.copySelection()
-    }
+    @objc func undo(_ sender: Any?) { nvim.edit(.undo) }
+    @objc func redo(_ sender: Any?) { nvim.edit(.redo) }
+    @objc func cut(_ sender: Any?) { nvim.copySelection(cut: true) }
+    @objc func copy(_ sender: Any?) { nvim.copySelection() }
+    override func selectAll(_ sender: Any?) { nvim.edit(.selectAll) }
 
-    @objc func pasteClipboard(_ sender: Any?) {
+    @objc func paste(_ sender: Any?) {
         if let text = NSPasteboard.general.string(forType: .string) { nvim.paste(text) }
     }
 
@@ -187,6 +258,47 @@ final class EditorView: NSView {
         let steps = Int(scrollRemainder)
         scrollRemainder -= CGFloat(steps)
         for _ in 0..<min(10, abs(steps)) { mouse(event, "wheel", steps > 0 ? "up" : "down") }
+    }
+}
+
+// Only the pending composition lives in AppKit. Neovim owns all committed text.
+extension EditorView: @preconcurrency NSTextInputClient {
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        unmarkText()
+        let text = (string as? NSAttributedString)?.string ?? (string as? String ?? "")
+        if !text.isEmpty { nvim.key(text.replacingOccurrences(of: "<", with: "<LT>")) }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        composition = (string as? NSAttributedString)?.string ?? (string as? String ?? "")
+        compositionSelection = selectedRange
+        needsDisplay = true
+    }
+
+    func unmarkText() {
+        guard hasMarkedText() else { return }
+        composition = ""
+        compositionSelection = NSRange(location: 0, length: 0)
+        needsDisplay = true
+    }
+
+    func hasMarkedText() -> Bool { !composition.isEmpty }
+    func selectedRange() -> NSRange { compositionSelection }
+    func markedRange() -> NSRange {
+        NSRange(location: hasMarkedText() ? 0 : NSNotFound, length: composition.utf16.count)
+    }
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard hasMarkedText(), NSMaxRange(range) <= composition.utf16.count else { return nil }
+        actualRange?.pointee = range
+        return NSAttributedString(string: (composition as NSString).substring(with: range))
+    }
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let window else { return .zero }
+        let cell = NSRect(x: inset.x + CGFloat(grid.cursor.column) * width,
+                          y: inset.y + CGFloat(grid.cursor.row) * height, width: width, height: height)
+        return window.convertToScreen(convert(cell, to: nil))
     }
 }
 
