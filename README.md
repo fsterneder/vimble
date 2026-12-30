@@ -1,6 +1,6 @@
 <p align="center"><img src="Resources/vimble.png" alt="" width="112"></p>
 
-# vimble 0.1
+# vimble 1.0
 
 vimble is a single-window macOS editor built with Swift and AppKit. It runs your
 installed Neovim with `nvim --embed`, draws the editor in a native view, and
