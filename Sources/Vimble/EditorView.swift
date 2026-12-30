@@ -32,6 +32,10 @@ final class EditorView: NSView {
     private var cachedStyleRevision = -1
     private var scrollRemainderY: CGFloat = 0
     private var scrollRemainderX: CGFloat = 0
+    private var magnifyAccumulator: CGFloat = 0
+    private var cursorBlinkTimer: Timer?
+    private var cursorVisible = true
+    private var lastBlinkSignature = (-1, -1, "", 0, 0, 0)
     private var composition = ""
     private var compositionSelection = NSRange(location: 0, length: 0)
     private var acceptingDrop = false {
@@ -142,7 +146,12 @@ final class EditorView: NSView {
     static func fileURLs(from pasteboard: NSPasteboard) -> [URL] {
         let urls = pasteboard.readObjects(forClasses: [NSURL.self],
                                          options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        return urls.filter { !$0.hasDirectoryPath && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        return urls.filter {
+            guard let values = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]) else {
+                return false
+            }
+            return values.isRegularFile == true || values.isDirectory == true
+        }
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -174,6 +183,58 @@ final class EditorView: NSView {
         nvim.resize(gridSize)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            cursorBlinkTimer?.invalidate()
+            cursorBlinkTimer = nil
+        }
+    }
+
+    func updateFocus(_ gained: Bool) {
+        if gained {
+            lastBlinkSignature = (-1, -1, "", 0, 0, 0)
+            updateCursorBlink(focused: true)
+        } else {
+            cursorBlinkTimer?.invalidate()
+            cursorBlinkTimer = nil
+            cursorVisible = true
+        }
+        needsDisplay = true
+    }
+
+    private func updateCursorBlink(focused: Bool? = nil) {
+        let isFocused = focused ?? (window?.isKeyWindow == true)
+        let signature = (grid.cursor.row, grid.cursor.column, grid.cursorShape,
+                         grid.cursorBlinkWait, grid.cursorBlinkOn, grid.cursorBlinkOff)
+        if !isFocused || grid.busy || grid.cursorBlinkOn <= 0 || grid.cursorBlinkOff <= 0 {
+            cursorBlinkTimer?.invalidate()
+            cursorBlinkTimer = nil
+            cursorVisible = true
+            lastBlinkSignature = signature
+            return
+        }
+        guard signature != lastBlinkSignature || cursorBlinkTimer == nil else { return }
+        lastBlinkSignature = signature
+        cursorVisible = true
+        let initialDelay = grid.cursorBlinkWait > 0 ? grid.cursorBlinkWait : grid.cursorBlinkOn
+        scheduleCursorBlink(afterMilliseconds: initialDelay)
+    }
+
+    private func scheduleCursorBlink(afterMilliseconds ms: Int) {
+        cursorBlinkTimer?.invalidate()
+        cursorBlinkTimer = Timer.scheduledTimer(withTimeInterval: Double(ms) / 1000, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.window?.isKeyWindow == true,
+                      self.grid.cursorBlinkOn > 0, self.grid.cursorBlinkOff > 0 else { return }
+                self.cursorVisible.toggle()
+                self.needsDisplay = true
+                let nextDelay = self.cursorVisible ? self.grid.cursorBlinkOn : self.grid.cursorBlinkOff
+                self.scheduleCursorBlink(afterMilliseconds: nextDelay)
+            }
+        }
+    }
+
     func displayFrame(_ frame: Grid) {
         let backgroundChanged = grid.background != frame.background || grid.size.rows == 0
         grid = frame
@@ -203,14 +264,25 @@ final class EditorView: NSView {
             window?.backgroundColor = color
             window?.appearance = NSAppearance(named: color.relativeLuminance < 0.5 ? .darkAqua : .aqua)
         }
+        updateCursorBlink()
         needsDisplay = true
     }
 
     private struct Style {
         let background: NSColor
         let foreground: NSColor
+        let undercurlColor: NSColor?
         let hasTextDecoration: Bool
         var attributes: [NSAttributedString.Key: Any]
+    }
+
+    static func underlineStyle(for attributes: [String: Value]) -> (style: NSUnderlineStyle?, isCurl: Bool) {
+        if attributes["undercurl"] == .bool(true) { return (nil, true) }
+        if attributes["underdouble"] == .bool(true) { return (.double, false) }
+        if attributes["underdotted"] == .bool(true) { return ([.single, .patternDot], false) }
+        if attributes["underdashed"] == .bool(true) { return ([.single, .patternDash], false) }
+        if attributes["underline"] == .bool(true) { return (.single, false) }
+        return (nil, false)
     }
 
     private func style(_ id: Int) -> Style {
@@ -228,19 +300,51 @@ final class EditorView: NSView {
         if h["italic"] == .bool(true) { face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) }
         var attrs: [NSAttributedString.Key: Any] = [.font: face, .foregroundColor: fg, .ligature: 0, .kern: 0]
         var decorated = false
+        var undercurlColor: NSColor?
         if h["strikethrough"] == .bool(true) {
             attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             decorated = true
         }
-        if h.contains(where: { $0.key.hasPrefix("under") && $0.value == .bool(true) }) {
-            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        let underline = Self.underlineStyle(for: h)
+        if underline.isCurl || underline.style != nil {
             let specialRGB = h["special"]?.number ?? grid.special
-            attrs[.underlineColor] = specialRGB.map { NSColor(rgb: $0) } ?? fg
+            let color = specialRGB.map { NSColor(rgb: $0) } ?? fg
+            if underline.isCurl {
+                undercurlColor = color
+            } else if let ul = underline.style {
+                attrs[.underlineStyle] = ul.rawValue
+                attrs[.underlineColor] = color
+            }
             decorated = true
         }
-        let resolved = Style(background: bg, foreground: fg, hasTextDecoration: decorated, attributes: attrs)
+        let resolved = Style(background: bg, foreground: fg, undercurlColor: undercurlColor,
+                             hasTextDecoration: decorated, attributes: attrs)
         cachedStyles[id] = resolved
         return resolved
+    }
+
+    private func drawUndercurl(from x0: CGFloat, to x1: CGFloat, y: CGFloat, color: NSColor) {
+        guard x1 > x0 else { return }
+        let path = NSBezierPath()
+        let baseline = y + height - 2.5
+        let step: CGFloat = 3
+        let amplitude: CGFloat = 1.5
+        var x = x0
+        var up = true
+        path.move(to: NSPoint(x: x, y: baseline))
+        while x < x1 {
+            let next = min(x + step, x1)
+            let mid = (x + next) / 2
+            let controlY = baseline + (up ? -amplitude : amplitude)
+            path.curve(to: NSPoint(x: next, y: baseline),
+                       controlPoint1: NSPoint(x: mid, y: controlY),
+                       controlPoint2: NSPoint(x: mid, y: controlY))
+            x = next
+            up.toggle()
+        }
+        color.setStroke()
+        path.lineWidth = 1.1
+        path.stroke()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -279,12 +383,17 @@ final class EditorView: NSView {
                     }
                 } else if col < line.count, line[col].text.isEmpty { col += 1 }
                 let x = inset.x + CGFloat(start) * width
+                let x0 = round(x)
+                let x1 = round(inset.x + CGFloat(col) * width)
                 if paint.background != background {
                     paint.background.setFill()
-                    NSRect(x: x, y: y, width: CGFloat(col - start) * width, height: height).fill()
+                    NSRect(x: x0, y: y, width: max(0, x1 - x0), height: height).fill()
                 }
                 if hasVisibleText || paint.hasTextDecoration {
                     (text as NSString).draw(at: NSPoint(x: x, y: y + offset), withAttributes: paint.attributes)
+                }
+                if let curlColor = paint.undercurlColor {
+                    drawUndercurl(from: x0, to: x1, y: y, color: curlColor)
                 }
             }
         }
@@ -318,6 +427,7 @@ final class EditorView: NSView {
             NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)).stroke()
             return
         }
+        guard cursorVisible else { return }
         cursorFill.setFill()
         let pct = min(max(grid.cursorCellPercentage, 0), 100)
         switch grid.cursorShape {
@@ -439,6 +549,21 @@ extension EditorView {
         let stepsX = Int(scrollRemainderX)
         scrollRemainderX -= CGFloat(stepsX)
         for _ in 0..<min(10, abs(stepsX)) { mouse(event, "wheel", stepsX > 0 ? "left" : "right") }
+    }
+
+    override func magnify(with event: NSEvent) {
+        if event.phase == .began { magnifyAccumulator = 0 }
+        magnifyAccumulator += event.magnification
+        let threshold: CGFloat = 0.08
+        while magnifyAccumulator >= threshold {
+            larger(nil)
+            magnifyAccumulator -= threshold
+        }
+        while magnifyAccumulator <= -threshold {
+            smaller(nil)
+            magnifyAccumulator += threshold
+        }
+        if event.phase == .ended || event.phase == .cancelled { magnifyAccumulator = 0 }
     }
 }
 

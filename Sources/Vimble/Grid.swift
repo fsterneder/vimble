@@ -22,6 +22,9 @@ struct Grid {
     private(set) var cursorShape = "block"
     private(set) var cursorCellPercentage = 0
     private(set) var cursorAttrID = 0
+    private(set) var cursorBlinkWait = 0
+    private(set) var cursorBlinkOn = 0
+    private(set) var cursorBlinkOff = 0
     private(set) var busy = false
     private(set) var mode = "normal"
     private(set) var guifont: String?
@@ -108,10 +111,16 @@ struct Grid {
             cursorShape = info["cursor_shape"]?.text ?? "block"
             cursorCellPercentage = info["cell_percentage"]?.number ?? 0
             cursorAttrID = info["attr_id"]?.number ?? 0
+            cursorBlinkWait = info["blinkwait"]?.number ?? 0
+            cursorBlinkOn = info["blinkon"]?.number ?? 0
+            cursorBlinkOff = info["blinkoff"]?.number ?? 0
         } else {
             cursorShape = "block"
             cursorCellPercentage = 0
             cursorAttrID = 0
+            cursorBlinkWait = 0
+            cursorBlinkOn = 0
+            cursorBlinkOff = 0
         }
     }
 

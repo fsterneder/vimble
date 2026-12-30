@@ -15,7 +15,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     }
 
     private func openFiles(_ urls: [URL]) {
-        pendingFiles.append(contentsOf: urls.filter { $0.isFileURL && !$0.hasDirectoryPath })
+        pendingFiles.append(contentsOf: urls.filter(\.isFileURL))
         guard let window, editor.nvim.ready, !presentingFilePanel, !pendingFiles.isEmpty else { return }
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(editor)
@@ -26,7 +26,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     @objc private func openDocument(_ sender: Any?) {
         guard window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.directoryURL = window.representedURL?.deletingLastPathComponent()
         presentingFilePanel = true
@@ -192,12 +192,40 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         return false
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { editor.needsDisplay = true }
-    func windowDidResignKey(_ notification: Notification) { editor.needsDisplay = true }
+    func windowDidBecomeKey(_ notification: Notification) {
+        editor.updateFocus(true)
+        editor.nvim.setFocus(true)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        editor.updateFocus(false)
+        editor.nvim.setFocus(false)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let window {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if finished || !editor.nvim.running { return .terminateNow }
         window.makeKeyAndOrderFront(nil)
+        if editor.nvim.isClosing {
+            let alert = NSAlert()
+            alert.messageText = "Neovim has not quit yet."
+            alert.informativeText = "Finish or cancel any prompt inside the editor, or force quit vimble and discard unsaved changes."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Force Quit")
+            if alert.runModal() == .alertSecondButtonReturn {
+                finished = true
+                editor.nvim.stop()
+                return .terminateNow
+            }
+            return .terminateCancel
+        }
         editor.nvim.requestQuit()
         return .terminateCancel
     }

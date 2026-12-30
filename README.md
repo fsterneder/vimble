@@ -27,14 +27,14 @@ before opening a new build. To open a file from the command line, run
 
 ## Files and shortcuts
 
-Choose **Open With → vimble** in Finder, drop files onto the window, or use
-the File menu. The first file becomes active. Other files stay in Neovim
+Choose **Open With → vimble** in Finder, drop files or folders onto the window,
+or use the File menu. The first item becomes active. Other files stay in Neovim
 buffers, including unsaved edits. Use `:ls`, `:bnext`, and `:bprevious` to navigate.
 
 | Shortcut | Action |
 | --- | --- |
 | ⌘N | Start an untitled buffer in this window |
-| ⌘O | Choose one or more files |
+| ⌘O | Choose files or folders |
 | ⌘S | Write through Neovim, choosing a name for a new file |
 | ⇧⌘S | Save As and continue editing the new file |
 | ⌘A | Select the whole buffer in Visual Line mode |

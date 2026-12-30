@@ -78,6 +78,7 @@ final class Neovim {
     var onError: (String) -> Void = { _ in }
     var onExit: (ExitInfo) -> Void = { _ in }
     var running: Bool { handle.process.isRunning }
+    var isClosing: Bool { closing }
 
     deinit {
         handle.stop()
@@ -361,6 +362,10 @@ final class Neovim {
 
     func mouse(_ button: String, _ action: String, modifiers: String = "", row: Int, column: Int) {
         send("nvim_input_mouse", [.string(button), .string(action), .string(modifiers), .int(0), .int(row), .int(column)])
+    }
+
+    func setFocus(_ gained: Bool) {
+        send("nvim_ui_set_focus", [.bool(gained)])
     }
 
     func requestQuit() {

@@ -147,7 +147,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     let file = URL(fileURLWithPath: #filePath)
     let folder = file.deletingLastPathComponent()
     #expect(pasteboard.writeObjects([file as NSURL, folder as NSURL]))
-    #expect(EditorView.fileURLs(from: pasteboard).map(\.path) == [file.path])
+    #expect(EditorView.fileURLs(from: pasteboard).map(\.path) == [file.path, folder.path])
     pasteboard.clearContents()
     pasteboard.setString("not a file", forType: .string)
     #expect(EditorView.fileURLs(from: pasteboard).isEmpty)
@@ -371,7 +371,8 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
         .array([.string("default_colors_set"), .array([.int(0x112233), .int(0x445566), .int(0xff0000)])]),
         .array([.string("mode_info_set"), .array([.bool(true), .array([
             .map(["cursor_shape": .string("block"), "attr_id": .int(7)]),
-            .map(["cursor_shape": .string("vertical"), "cell_percentage": .int(25), "attr_id": .int(8)])
+            .map(["cursor_shape": .string("vertical"), "cell_percentage": .int(25), "attr_id": .int(8),
+                  "blinkwait": .int(700), "blinkon": .int(400), "blinkoff": .int(250)])
         ])])]),
         .array([.string("mode_change"), .array([.string("insert"), .int(1)])]),
         .array([.string("option_set"), .array([.string("guifont"), .string("Menlo:h14")])]),
@@ -383,6 +384,9 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     #expect(grid.cursorShape == "vertical")
     #expect(grid.cursorCellPercentage == 25)
     #expect(grid.cursorAttrID == 8)
+    #expect(grid.cursorBlinkWait == 700)
+    #expect(grid.cursorBlinkOn == 400)
+    #expect(grid.cursorBlinkOff == 250)
     #expect(grid.guifont == "Menlo:h14")
     #expect(grid.linespace == 3)
 
@@ -462,6 +466,19 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     #expect(EditorView.mouseModifiers(for: []) == "")
     #expect(NSColor(rgb: 0x0000aa).relativeLuminance < 0.5)
     #expect(NSColor(rgb: 0xf5f5f5).relativeLuminance > 0.5)
+
+    let curl = EditorView.underlineStyle(for: ["undercurl": .bool(true)])
+    #expect(curl.isCurl && curl.style == nil)
+    let double = EditorView.underlineStyle(for: ["underdouble": .bool(true)])
+    #expect(!double.isCurl && double.style == .double)
+    let dotted = EditorView.underlineStyle(for: ["underdotted": .bool(true)])
+    #expect(!dotted.isCurl && dotted.style == [.single, .patternDot])
+    let dashed = EditorView.underlineStyle(for: ["underdashed": .bool(true)])
+    #expect(!dashed.isCurl && dashed.style == [.single, .patternDash])
+    let single = EditorView.underlineStyle(for: ["underline": .bool(true)])
+    #expect(!single.isCurl && single.style == .single)
+    let disabled = EditorView.underlineStyle(for: ["underline": .bool(false), "undercurl": .bool(false)])
+    #expect(!disabled.isCurl && disabled.style == nil)
 }
 
 @Test @MainActor func appExitHandlingLaunchArgsAndMenus() {
@@ -510,4 +527,33 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     #expect(exitInfo?.status == 1)
     #expect(exitInfo?.reason == .exit)
     #expect(exitInfo.flatMap(App.exitErrorMessage(for:)) == nil)
+}
+
+@Test @MainActor func focusEventsAndFolderOpen() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try "hello\n".write(to: directory.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+
+    let nvim = Neovim()
+    var grid = Grid()
+    var errors = [String]()
+    nvim.onFrame = { grid = $0 }
+    nvim.onError = { errors.append($0) }
+    try nvim.start(size: GridSize(columns: 90, rows: 24), clean: true)
+    defer { nvim.stop() }
+    try await eventually { nvim.ready && !grid.lines.isEmpty }
+
+    func firstLine() -> String { grid.lines[0].map(\.text).joined().trimmingCharacters(in: .whitespaces) }
+    nvim.key(":autocmd FocusLost * call setline(1, 'focus-lost')<CR>")
+    nvim.key(":autocmd FocusGained * call setline(1, 'focus-gained')<CR>")
+    nvim.setFocus(false)
+    try await eventually { firstLine() == "focus-lost" }
+    nvim.setFocus(true)
+    try await eventually { firstLine() == "focus-gained" }
+
+    // Opening a directory loads it without errors.
+    nvim.open([directory])
+    try await eventually { grid.lines.contains { $0.map(\.text).joined().contains("note.txt") } }
+    #expect(errors.isEmpty)
 }
