@@ -7,10 +7,64 @@ final class Neovim {
         let buffer: Int
         let path: String
     }
+    struct ExitInfo: Equatable, Sendable {
+        let status: Int32
+        let reason: Process.TerminationReason
+        let stderr: String
+    }
+
+    private final class ProcessHandle: @unchecked Sendable {
+        let process = Process()
+        let input = Pipe()
+        private let lock = NSLock()
+        private var started = false
+
+        func markStarted() {
+            lock.withLock { started = true }
+        }
+
+        func stop() {
+            let shouldStop = lock.withLock { () -> Bool in
+                guard started else { return false }
+                started = false
+                return true
+            }
+            guard shouldStop else { return }
+            try? input.fileHandleForWriting.close()
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+    }
+
+    private final class StderrBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit = 16_384
+        private var data = Data()
+
+        func append(_ chunk: Data) {
+            lock.withLock {
+                if chunk.count >= limit {
+                    data = Data(chunk.suffix(limit))
+                } else {
+                    data.append(chunk)
+                    if data.count > limit {
+                        data.removeFirst(data.count - limit)
+                    }
+                }
+            }
+        }
+
+        var text: String {
+            lock.withLock {
+                String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+    }
+
     private var nextID = 0
     private var pending: [Int: Request] = [:]
-    private let process = Process()
-    private let input = Pipe()
+    private let handle = ProcessHandle()
     private let writer = DispatchQueue(label: "vimble.rpc.write")
     private var grid = Grid()
     private var requestedSize: GridSize?
@@ -22,8 +76,16 @@ final class Neovim {
     var onSavePanel: (SaveTarget) -> Void = { _ in }
     var onFrame: (Grid) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
-    var onExit: (Int32) -> Void = { _ in }
-    var running: Bool { process.isRunning }
+    var onExit: (ExitInfo) -> Void = { _ in }
+    var running: Bool { handle.process.isRunning }
+
+    deinit {
+        handle.stop()
+    }
+
+    func stop() {
+        handle.stop()
+    }
 
     func start(size: GridSize, files: [String] = [], clean: Bool = false,
                environment: [String: String] = ProcessInfo.processInfo.environment) throws {
@@ -38,6 +100,10 @@ final class Neovim {
         }
 
         let output = Pipe()
+        let errorPipe = Pipe()
+        let stderrBuffer = StderrBuffer()
+        let stderrGroup = DispatchGroup()
+        let process = handle.process
         process.environment = env
         process.executableURL = URL(fileURLWithPath: executable)
         // Parallel test instances would otherwise share the swap file for [No Name].
@@ -46,21 +112,42 @@ final class Neovim {
         if FileManager.default.currentDirectoryPath == "/" {
             process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         }
-        process.standardInput = input
+        process.standardInput = handle.input
         process.standardOutput = output
-        process.standardError = FileHandle.standardError
+        process.standardError = errorPipe
         process.terminationHandler = { [weak self] child in
-            DispatchQueue.main.async { self?.onExit(child.terminationStatus) }
+            let status = child.terminationStatus
+            let reason = child.terminationReason
+            DispatchQueue.global(qos: .utility).async {
+                _ = stderrGroup.wait(timeout: .now() + .milliseconds(100))
+                let info = ExitInfo(status: status, reason: reason, stderr: stderrBuffer.text)
+                DispatchQueue.main.async { self?.onExit(info) }
+            }
         }
         try process.run()
+        handle.markStarted()
+
+        // Continuously drain stderr into a bounded tail buffer so the pipe can never deadlock Neovim.
+        let errorReader = errorPipe.fileHandleForReading
+        stderrGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer { stderrGroup.leave() }
+            while true {
+                let data = errorReader.availableData
+                if data.isEmpty { break }
+                stderrBuffer.append(data)
+            }
+        }
+
         let reader = output.fileHandleForReading
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             var decoder = MessageStream()
             do {
-                while true {
+                while self != nil {
                     let data = reader.availableData
                     if data.isEmpty { break }
                     let messages = try decoder.receive(data)
+                    guard self != nil else { break }
                     DispatchQueue.main.async { [weak self] in self?.handle(messages) }
                 }
             } catch {
@@ -82,9 +169,9 @@ final class Neovim {
             header = [.int(0), .int(nextID)]
         }
         let data = Value.array(header + [.string(method), .array(args)]).encoded()
-        let handle = input.fileHandleForWriting
+        let writeHandle = handle.input.fileHandleForWriting
         writer.async { [weak self] in
-            do { try handle.write(contentsOf: data) }
+            do { try writeHandle.write(contentsOf: data) }
             catch {
                 DispatchQueue.main.async { [weak self] in
                     if self?.running == true { self?.onError("Could not send input to Neovim.") }
@@ -116,7 +203,7 @@ final class Neovim {
                           let path = frame[3].fields["path"]?.text {
                     onSavePanel(SaveTarget(buffer: buffer, path: path))
                 }
-            } else if frame.count == 3, frame[1] == .string("vimble_document") {
+            } else if frame.count == 3, frame[0] == .int(2), frame[1] == .string("vimble_document") {
                 let args = frame[2].items
                 guard args.count == 2, let path = args[0].text else { continue }
                 onDocument(path.isEmpty ? nil : URL(fileURLWithPath: path), args[1] == .bool(true))
@@ -124,7 +211,7 @@ final class Neovim {
                     ready = true
                     onReady()
                 }
-            } else if frame.count == 3, frame[1] == .string("nvim_error_event") {
+            } else if frame.count == 3, frame[0] == .int(2), frame[1] == .string("nvim_error_event") {
                 onError(frame[2].items.last?.text ?? "Neovim reported an error.")
             }
         }
@@ -156,10 +243,11 @@ final class Neovim {
             vim.rpcnotify(channel, 'vimble_document', path, lastModified)
           end
         end
-        local events = {'BufEnter', 'BufFilePost', 'BufWritePost', 'TextChanged', 'TextChangedI', 'TextChangedP'}
+        local events = {'BufEnter', 'BufFilePost', 'BufReadPost', 'BufWritePost', 'TextChanged', 'TextChangedI', 'TextChangedP'}
         local group = api.nvim_create_augroup('VimbleDocument', {})
         local function start()
           api.nvim_create_autocmd(events, {group = group, callback = update})
+          api.nvim_create_autocmd('OptionSet', {group = group, pattern = 'modified', callback = update})
           update()
         end
         if vim.v.vim_did_enter == 1 then start()
@@ -271,8 +359,8 @@ final class Neovim {
         send("nvim_exec_lua", [.string(script), .array([.string(action.rawValue)])], id: .edit)
     }
 
-    func mouse(_ button: String, _ action: String, row: Int, column: Int) {
-        send("nvim_input_mouse", [.string(button), .string(action), .string(""), .int(0), .int(row), .int(column)])
+    func mouse(_ button: String, _ action: String, modifiers: String = "", row: Int, column: Int) {
+        send("nvim_input_mouse", [.string(button), .string(action), .string(modifiers), .int(0), .int(row), .int(column)])
     }
 
     func requestQuit() {

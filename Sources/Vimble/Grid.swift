@@ -16,11 +16,19 @@ struct Grid {
     private(set) var highlights: [Int: [String: Value]] = [:]
     private(set) var foreground = 0xe0e2ea
     private(set) var background = 0x14161b
+    private(set) var special: Int?
+    private(set) var styleRevision = 0
     private(set) var cursor = (row: 0, column: 0)
     private(set) var cursorShape = "block"
+    private(set) var cursorCellPercentage = 0
+    private(set) var cursorAttrID = 0
     private(set) var busy = false
     private(set) var mode = "normal"
+    private(set) var guifont: String?
+    private(set) var linespace = 0
     private var modes: [Value] = []
+    private var modeIndex = 0
+    private var cursorStyleEnabled = true
 
     /// One notification can contain many calls grouped by event name.
     mutating func redraw(_ events: [Value], flush: (Grid) -> Void) {
@@ -56,16 +64,34 @@ struct Grid {
                 case "grid_cursor_goto" where args.count >= 3:
                     cursor = (args[1].number ?? 0, args[2].number ?? 0)
                 case "default_colors_set" where args.count >= 2:
-                    foreground = args[0].number ?? foreground
-                    background = args[1].number ?? background
+                    if let fg = args[0].number, fg >= 0 { foreground = fg }
+                    if let bg = args[1].number, bg >= 0 { background = bg }
+                    if args.count >= 3, let sp = args[2].number {
+                        special = sp >= 0 ? sp : nil
+                    }
+                    styleRevision &+= 1
                 case "hl_attr_define" where args.count >= 2:
-                    if let id = args[0].number { highlights[id] = args[1].fields }
+                    if let id = args[0].number {
+                        highlights[id] = args[1].fields
+                        styleRevision &+= 1
+                    }
                 case "mode_info_set" where args.count >= 2:
+                    cursorStyleEnabled = args[0] != .bool(false)
                     modes = args[1].items
+                    applyMode(index: modeIndex)
                 case "mode_change" where args.count >= 2:
                     mode = args[0].text ?? "normal"
-                    if let index = args[1].number, modes.indices.contains(index) {
-                        cursorShape = modes[index].fields["cursor_shape"]?.text ?? "block"
+                    if let index = args[1].number {
+                        modeIndex = index
+                        applyMode(index: index)
+                    }
+                case "option_set" where args.count >= 2:
+                    switch args[0].text {
+                    case "guifont":
+                        guifont = args[1].text ?? ""
+                    case "linespace":
+                        if let value = args[1].number { linespace = value }
+                    default: break
                     }
                 case "busy_start": busy = true
                 case "busy_stop": busy = false
@@ -73,6 +99,19 @@ struct Grid {
                 default: break
                 }
             }
+        }
+    }
+
+    private mutating func applyMode(index: Int) {
+        if cursorStyleEnabled, modes.indices.contains(index) {
+            let info = modes[index].fields
+            cursorShape = info["cursor_shape"]?.text ?? "block"
+            cursorCellPercentage = info["cell_percentage"]?.number ?? 0
+            cursorAttrID = info["attr_id"]?.number ?? 0
+        } else {
+            cursorShape = "block"
+            cursorCellPercentage = 0
+            cursorAttrID = 0
         }
     }
 
@@ -85,11 +124,36 @@ struct Grid {
         let (top, bottom, left, right, dy, dx) = (area[0], area[1], area[2], area[3], area[4], area[5])
         guard top >= 0, top < bottom, bottom <= size.rows, left >= 0,
               left < right, right <= size.columns else { return }
-        let old = lines
-        for row in top..<bottom where (top..<bottom).contains(row + dy) {
-            for col in left..<right where (left..<right).contains(col + dx) {
-                lines[row][col] = old[row + dy][col + dx]
+        guard dy != 0 || dx != 0 else { return }
+        let dstRowStart = max(top, top - dy)
+        let dstRowEnd = min(bottom, bottom - dy)
+        guard dstRowStart < dstRowEnd else { return }
+        let dstColStart = max(left, left - dx)
+        let dstColEnd = min(right, right - dx)
+        guard dstColStart < dstColEnd else { return }
+
+        let fullWidth = dx == 0 && left == 0 && right == size.columns
+        func copyRow(_ row: Int) {
+            if fullWidth {
+                lines[row] = lines[row + dy]
+            } else if dy != 0 {
+                for col in dstColStart..<dstColEnd {
+                    lines[row][col] = lines[row + dy][col + dx]
+                }
+            } else if dx > 0 {
+                for col in dstColStart..<dstColEnd {
+                    lines[row][col] = lines[row][col + dx]
+                }
+            } else {
+                for col in (dstColStart..<dstColEnd).reversed() {
+                    lines[row][col] = lines[row][col + dx]
+                }
             }
+        }
+        if dy >= 0 {
+            for row in dstRowStart..<dstRowEnd { copyRow(row) }
+        } else {
+            for row in (dstRowStart..<dstRowEnd).reversed() { copyRow(row) }
         }
         // Neovim always follows a scroll with grid_line for newly exposed cells.
     }

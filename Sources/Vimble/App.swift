@@ -2,7 +2,7 @@ import AppKit
 
 @main
 @MainActor
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private let editor = EditorView()
     private var window: NSWindow!
     private var finished = false
@@ -118,15 +118,65 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSPasteboard.general.setString(text, forType: .string)
         }
         editor.nvim.onError = { [weak self] in self?.fail($0) }
-        editor.nvim.onExit = { [weak self] status in
+        editor.nvim.onExit = { [weak self] info in
             guard let self, !finished else { return }
             finished = true
-            if status != 0 { fail("Neovim exited with status \(status).") }
-            else { NSApp.terminate(nil) }
+            if let message = Self.exitErrorMessage(for: info) {
+                fail(message)
+            } else {
+                NSApp.terminate(nil)
+            }
         }
         do {
-            try editor.nvim.start(size: editor.gridSize, files: Array(CommandLine.arguments.dropFirst()))
+            let files = Self.launchFiles(from: Array(CommandLine.arguments.dropFirst()))
+            try editor.nvim.start(size: editor.gridSize, files: files)
         } catch { fail(error.localizedDescription) }
+    }
+
+    static func exitErrorMessage(for info: Neovim.ExitInfo) -> String? {
+        if info.reason == .exit && (info.status == 0 || info.status == 1) {
+            return nil
+        }
+        var message = info.reason == .uncaughtSignal
+            ? "Neovim terminated with signal \(info.status)."
+            : "Neovim exited with status \(info.status)."
+        if !info.stderr.isEmpty {
+            message += "\n\n\(info.stderr)"
+        }
+        return message
+    }
+
+    static func launchFiles(from arguments: [String]) -> [String] {
+        var files: [String] = []
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--" {
+                files.append(contentsOf: arguments[(index + 1)...])
+                break
+            }
+            if arg.hasPrefix("-psn_") {
+                index += 1
+                continue
+            }
+            if arg.hasPrefix("-NS") || arg.hasPrefix("-Apple") || arg.hasPrefix("-com.apple.") {
+                index += 2
+                continue
+            }
+            files.append(arg)
+            index += 1
+        }
+        return files
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(newDocument(_:)), #selector(openDocument(_:)),
+             #selector(saveDocument(_:)), #selector(saveDocumentAs(_:)):
+            return !presentingFilePanel && window?.attachedSheet == nil && editor.nvim.ready
+        default:
+            return true
+        }
     }
 
     private func fail(_ message: String) {
@@ -153,6 +203,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setUpMenus() {
+        let bar = makeMainMenu()
+        if let windowMenu = bar.item(withTitle: "Window")?.submenu {
+            NSApp.windowsMenu = windowMenu
+        }
+        NSApp.mainMenu = bar
+    }
+
+    func makeMainMenu() -> NSMenu {
         let bar = NSMenu()
         func menu(_ title: String) -> NSMenu {
             let item = bar.addItem(withTitle: title, action: nil, keyEquivalent: "")
@@ -187,7 +245,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = menu("Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        NSApp.windowsMenu = window
-        NSApp.mainMenu = bar
+        return bar
     }
 }

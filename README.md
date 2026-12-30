@@ -42,7 +42,7 @@ buffers, including unsaved edits. Use `:ls`, `:bnext`, and `:bprevious` to navig
 | ⌘V | Paste plain text at the cursor or replace the selection |
 | ⌘Z / ⇧⌘Z | Undo or redo with Neovim’s undo history |
 | ⌘+ or ⌘= / ⌘− | Increase or decrease the font by one point |
-| ⌘0 | Reset the font to 15 points |
+| ⌘0 | Reset the font to 12 points (or your `guifont` size) |
 | ⌘W / ⌘Q | Close the single window and quit after confirming unsaved changes |
 
 Use `i` to type and Escape to return to Normal mode. Copy and Cut preserve
@@ -58,19 +58,26 @@ startup. You can use this in your existing `init.lua` for GUI-only preferences.
 ```lua
 if vim.g.vimble then
   vim.opt.mouse = "a"
+  -- Optional: customize font and line spacing
+  -- vim.opt.guifont = "SF Mono:h12"
+  -- vim.opt.linespace = 0
 end
 ```
 
-Your colorscheme supplies the grid colors. vimble uses the macOS monospaced
-system font. The renderer supports a single composite grid and basic marked
-text composition. Some advanced input methods and highlight styles may differ
-from a terminal.
+Your colorscheme supplies the grid and cursor colors. vimble defaults to 12 pt
+SF Mono and honors `guifont` and `linespace` when set in your Neovim config.
+When `guifont` is set, `⌘+` / `⌘−` adjusts the size for the current session and
+`⌘0` resets to your configured `guifont` size. The renderer supports a single
+composite grid and basic marked text composition. Some advanced input methods
+and highlight styles may differ from a terminal.
 
 ## Tests
 
 Run `make test`. The Makefile locates Swift Testing in the standalone Command
-Line Tools. Tests cover the MessagePack stream, grid, file-drop pasteboard,
-font preferences, text composition, clipboard edits, new files, saving, and
-quit cancellation. Most sessions use `nvim --clean -n`. The large-file test
-loads a temporary configuration, plugins and custom mappings in isolated
-directories. Normal launches respect your Neovim swap and recovery settings.
+Line Tools. Tests cover MessagePack decoding and overflow handling, grid
+updates and scrolling, file-drop pasteboard, font preferences, `guifont` and
+`linespace`, key and mouse helpers, menu wiring, text composition, clipboard
+edits, new files, saving, modified-state tracking, and exit/quit handling. Most
+sessions use `nvim --clean -n`. The large-file test loads a temporary
+configuration, plugins and custom mappings in isolated directories. Normal
+launches respect your Neovim swap and recovery settings.

@@ -52,12 +52,12 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
 @Test @MainActor func realNeovim() async throws {
     let nvim = Neovim()
     var grid = Grid()
-    var status: Int32?
+    var exitInfo: Neovim.ExitInfo?
     var copied: String?
     nvim.onCopy = { copied = $0 }
     nvim.onFrame = { grid = $0 }
     nvim.onError = { Issue.record("Neovim error: \($0)") }
-    nvim.onExit = { status = $0 }
+    nvim.onExit = { exitInfo = $0 }
     let initial = GridSize(columns: 80, rows: 24)
     try nvim.start(size: initial, clean: true)
     defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
@@ -84,8 +84,9 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     try await eventually { !grid.lines.contains { $0.map(\.text).joined().contains("ancel") } }
     #expect(nvim.running)
     nvim.key(":qa!<CR>")
-    try await eventually { status != nil }
-    #expect(status == 0)
+    try await eventually { exitInfo != nil }
+    #expect(exitInfo?.status == 0)
+    #expect(exitInfo?.reason == .exit)
 }
 
 @Test @MainActor func fileWorkflow() async throws {
@@ -158,19 +159,28 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     defer { prefs.removePersistentDomain(forName: suite) }
     let view = EditorView(preferences: prefs)
     view.setFrameSize(NSSize(width: 1000, height: 660))
+    #expect(view.font.pointSize == CGFloat(EditorView.defaultFontSize))
     let original = view.gridSize
+    let actualItem = NSMenuItem(title: "Actual Size", action: #selector(EditorView.actualSize(_:)), keyEquivalent: "0")
+    let largerItem = NSMenuItem(title: "Larger", action: #selector(EditorView.larger(_:)), keyEquivalent: "+")
+    let smallerItem = NSMenuItem(title: "Smaller", action: #selector(EditorView.smaller(_:)), keyEquivalent: "-")
+    #expect(!view.validateMenuItem(actualItem))
     view.larger(nil)
-    #expect(view.font.pointSize == 16)
+    #expect(view.font.pointSize == 13)
+    #expect(view.validateMenuItem(actualItem))
     #expect(view.gridSize.columns < original.columns)
     #expect(view.gridSize.rows < original.rows)
     let reopened = EditorView(preferences: prefs)
-    #expect(reopened.font.pointSize == 16)
+    #expect(reopened.font.pointSize == 13)
     for _ in 0..<40 { reopened.smaller(nil) }
     #expect(reopened.font.pointSize == 9)
+    #expect(!reopened.validateMenuItem(smallerItem))
+    #expect(reopened.validateMenuItem(largerItem))
     for _ in 0..<40 { reopened.larger(nil) }
     #expect(reopened.font.pointSize == 32)
+    #expect(!reopened.validateMenuItem(largerItem))
     reopened.actualSize(nil)
-    #expect(EditorView(preferences: prefs).font.pointSize == 15)
+    #expect(EditorView(preferences: prefs).font.pointSize == 12)
 }
 
 @Test @MainActor func editingShortcuts() async throws {
@@ -327,4 +337,177 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     try await eventually { line(0).contains("café. ") }
     nvim.requestQuit()
     try await eventually { !nvim.running }
+}
+
+@Test func messageStreamHardening() throws {
+    var stream = MessageStream()
+    // Signed int64 (-1 and Int.min) should decode without error.
+    let signedNegOne = Data([0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    let signedMin = Data([0xd3, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    #expect(try stream.receive(signedNegOne + signedMin) == [.int(-1), .int(Int.min)])
+
+    // uint64 > Int.max must fail cleanly instead of wrapping negative.
+    let overflowUint64 = Data([0xcf, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    #expect(throws: MessageStream.Failure.invalid) {
+        _ = try stream.receive(overflowUint64)
+    }
+}
+
+@Test func gridColorsModesOptionsAndScroll() {
+    var grid = Grid()
+    let initialFg = grid.foreground
+    let initialBg = grid.background
+    let initialRev = grid.styleRevision
+
+    grid.redraw([
+        .array([.string("default_colors_set"), .array([.int(-1), .int(-1), .int(-1)])])
+    ]) { _ in }
+    #expect(grid.foreground == initialFg)
+    #expect(grid.background == initialBg)
+    #expect(grid.special == nil)
+    #expect(grid.styleRevision > initialRev)
+
+    grid.redraw([
+        .array([.string("default_colors_set"), .array([.int(0x112233), .int(0x445566), .int(0xff0000)])]),
+        .array([.string("mode_info_set"), .array([.bool(true), .array([
+            .map(["cursor_shape": .string("block"), "attr_id": .int(7)]),
+            .map(["cursor_shape": .string("vertical"), "cell_percentage": .int(25), "attr_id": .int(8)])
+        ])])]),
+        .array([.string("mode_change"), .array([.string("insert"), .int(1)])]),
+        .array([.string("option_set"), .array([.string("guifont"), .string("Menlo:h14")])]),
+        .array([.string("option_set"), .array([.string("linespace"), .int(3)])])
+    ]) { _ in }
+    #expect(grid.foreground == 0x112233)
+    #expect(grid.background == 0x445566)
+    #expect(grid.special == 0xff0000)
+    #expect(grid.cursorShape == "vertical")
+    #expect(grid.cursorCellPercentage == 25)
+    #expect(grid.cursorAttrID == 8)
+    #expect(grid.guifont == "Menlo:h14")
+    #expect(grid.linespace == 3)
+
+    // Scroll up, down, and horizontally without losing cells.
+    grid.redraw([
+        .array([.string("grid_resize"), .array([.int(1), .int(4), .int(3)])]),
+        .array([.string("grid_line"), .array([.int(1), .int(0), .int(0), .array(
+            ["a", "b", "c", "d"].map { .array([.string($0)]) }
+        )])]),
+        .array([.string("grid_line"), .array([.int(1), .int(1), .int(0), .array(
+            ["e", "f", "g", "h"].map { .array([.string($0)]) }
+        )])]),
+        .array([.string("grid_line"), .array([.int(1), .int(2), .int(0), .array(
+            ["i", "j", "k", "l"].map { .array([.string($0)]) }
+        )])]),
+        // Full-width scroll up by 1 row (dy = 1)
+        .array([.string("grid_scroll"), .array([1, 0, 3, 0, 4, 1, 0].map(Value.int))])
+    ]) { _ in }
+    #expect(grid.lines[0].map(\.text).joined() == "efgh")
+    #expect(grid.lines[1].map(\.text).joined() == "ijkl")
+
+    // Horizontal scroll right (dx = -1) on row 0
+    grid.redraw([
+        .array([.string("grid_scroll"), .array([1, 0, 1, 0, 4, 0, -1].map(Value.int))])
+    ]) { _ in }
+    #expect(grid.lines[0].map(\.text).joined() == "eefg")
+}
+
+@Test @MainActor func guiFontAndLinespaceControls() throws {
+    let suite = "vimble.test.\(UUID().uuidString)"
+    let prefs = try #require(UserDefaults(suiteName: suite))
+    defer { prefs.removePersistentDomain(forName: suite) }
+    prefs.set(16, forKey: "EditorFontSize")
+
+    let view = EditorView(preferences: prefs)
+    view.setFrameSize(NSSize(width: 1000, height: 660))
+    #expect(view.font.pointSize == 16)
+
+    var grid = Grid()
+    grid.redraw([
+        .array([.string("option_set"), .array([.string("guifont"), .string("Menlo:h14")])])
+    ]) { _ in }
+    view.displayFrame(grid)
+    #expect(view.font.pointSize == 14)
+    #expect(view.font.familyName == "Menlo")
+
+    // Zooming while guifont is active is session-only and does not overwrite UserDefaults.
+    view.larger(nil)
+    #expect(view.font.pointSize == 15)
+    #expect(prefs.integer(forKey: "EditorFontSize") == 16)
+    view.actualSize(nil)
+    #expect(view.font.pointSize == 14)
+
+    // Positive linespace increases row height and reduces visible rows.
+    let rowsBefore = view.gridSize.rows
+    grid.redraw([
+        .array([.string("option_set"), .array([.string("linespace"), .int(6)])])
+    ]) { _ in }
+    view.displayFrame(grid)
+    #expect(view.gridSize.rows < rowsBefore)
+
+    // Clearing guifont restores UserDefaults font size and SF Mono.
+    grid.redraw([
+        .array([.string("option_set"), .array([.string("guifont"), .string("")])])
+    ]) { _ in }
+    view.displayFrame(grid)
+    #expect(view.font.pointSize == 16)
+}
+
+@Test @MainActor func keyMouseAndAppearanceHelpers() {
+    #expect(EditorView.specialKey(for: 122) == "F1")
+    #expect(EditorView.specialKey(for: 111) == "F12")
+    #expect(EditorView.controlKey(for: " ") == "<C-Space>")
+    #expect(EditorView.controlKey(for: "<") == "<C-LT>")
+    #expect(EditorView.controlKey(for: "a") == "<C-a>")
+    #expect(EditorView.mouseModifiers(for: [.shift, .control, .option]) == "SCA")
+    #expect(EditorView.mouseModifiers(for: []) == "")
+    #expect(NSColor(rgb: 0x0000aa).relativeLuminance < 0.5)
+    #expect(NSColor(rgb: 0xf5f5f5).relativeLuminance > 0.5)
+}
+
+@Test @MainActor func appExitHandlingLaunchArgsAndMenus() {
+    #expect(App.exitErrorMessage(for: .init(status: 0, reason: .exit, stderr: "")) == nil)
+    #expect(App.exitErrorMessage(for: .init(status: 1, reason: .exit, stderr: "")) == nil)
+    let exitTwo = App.exitErrorMessage(for: .init(status: 2, reason: .exit, stderr: "boom"))
+    #expect(exitTwo == "Neovim exited with status 2.\n\nboom")
+    let sighup = App.exitErrorMessage(for: .init(status: 1, reason: .uncaughtSignal, stderr: ""))
+    #expect(sighup == "Neovim terminated with signal 1.")
+
+    #expect(App.launchFiles(from: ["-psn_0_12345", "-NSDocumentRevisionsDebugMode", "YES", "a.txt"]) == ["a.txt"])
+    #expect(App.launchFiles(from: ["-AppleLanguages", "(de)", "--", "-NSDocumentRevisionsDebugMode"]) == ["-NSDocumentRevisionsDebugMode"])
+
+    let app = App()
+    let menu = app.makeMainMenu()
+    let titles = menu.items.map(\.title)
+    #expect(titles == ["vimble", "File", "Edit", "View", "Window"])
+    let fileMenu = menu.item(withTitle: "File")?.submenu
+    let openItem = fileMenu?.item(withTitle: "Open…")
+    #expect(openItem?.keyEquivalent == "o")
+    #expect(openItem != nil && !app.validateMenuItem(openItem!))
+    let viewMenu = menu.item(withTitle: "View")?.submenu
+    #expect(viewMenu?.item(withTitle: "Actual Size")?.keyEquivalent == "0")
+}
+
+@Test @MainActor func cquitExitAndBufModifiedSet() async throws {
+    let nvim = Neovim()
+    var modified = false
+    var exitInfo: Neovim.ExitInfo?
+    nvim.onDocument = { _, dirty in modified = dirty }
+    nvim.onExit = { exitInfo = $0 }
+    nvim.onError = { Issue.record("Unexpected error: \($0)") }
+    try nvim.start(size: GridSize(columns: 80, rows: 24), clean: true)
+    defer { nvim.stop() }
+    try await eventually { nvim.ready }
+
+    // OptionSet (modified) fires on :set modified / :set nomodified without TextChanged.
+    nvim.key(":set modified<CR>")
+    try await eventually { modified }
+    nvim.key(":set nomodified<CR>")
+    try await eventually { !modified }
+
+    // :cquit exits with status 1 and terminationReason == .exit (suppressed by App).
+    nvim.key(":cquit<CR>")
+    try await eventually { exitInfo != nil }
+    #expect(exitInfo?.status == 1)
+    #expect(exitInfo?.reason == .exit)
+    #expect(exitInfo.flatMap(App.exitErrorMessage(for:)) == nil)
 }

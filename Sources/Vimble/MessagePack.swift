@@ -56,19 +56,30 @@ struct MessageStream {
             do { frames.append(try read(depth: 0)) }
             catch Failure.incomplete { offset = start; break }
         }
-        bytes.removeFirst(offset)
+        if offset == bytes.count {
+            bytes.removeAll(keepingCapacity: true)
+        } else if offset > 0 {
+            bytes.removeFirst(offset)
+        }
         offset = 0
         return frames
     }
 
     private mutating func take(_ count: Int) throws -> ArraySlice<UInt8> {
+        guard count >= 0 else { throw Failure.invalid }
         guard count <= bytes.count - offset else { throw Failure.incomplete }
         defer { offset += count }
         return bytes[offset..<(offset + count)]
     }
 
+    private mutating func uint64(_ size: Int) throws -> UInt64 {
+        try take(size).reduce(0 as UInt64) { ($0 << 8) | UInt64($1) }
+    }
+
     private mutating func uint(_ size: Int) throws -> Int {
-        try take(size).reduce(0) { ($0 << 8) | Int($1) }
+        let value = try uint64(size)
+        guard value <= UInt64(Int.max) else { throw Failure.invalid }
+        return Int(value)
     }
 
     private mutating func read(depth: Int) throws -> Value {
@@ -82,8 +93,9 @@ struct MessageStream {
         case 0xcc...0xcf: return .int(try uint(1 << (tag - 0xcc)))
         case 0xd0...0xd3:
             let size = 1 << (tag - 0xd0)
+            let raw = try uint64(size)
             let shift = 64 - size * 8
-            return .int((try uint(size) << shift) >> shift)
+            return .int(Int(Int64(bitPattern: raw << shift) >> shift))
         case 0xa0...0xbf, 0xd9...0xdb, 0xc4...0xc6:
             let size = tag < 0xc0 ? tag & 31 : try uint(1 << (tag - (tag >= 0xd9 ? 0xd9 : 0xc4)))
             return .string(String(decoding: try take(size), as: UTF8.self))
@@ -102,7 +114,11 @@ struct MessageStream {
             }
             return .map(map)
         case 0xca, 0xcb: _ = try take(tag == 0xca ? 4 : 8)
-        case 0xc7...0xc9: _ = try take(1 + uint(1 << (tag - 0xc7)))
+        case 0xc7...0xc9:
+            let length = try uint(1 << (tag - 0xc7))
+            let (total, overflow) = length.addingReportingOverflow(1)
+            guard !overflow else { throw Failure.invalid }
+            _ = try take(total)
         case 0xd4...0xd8: _ = try take(1 + (1 << (tag - 0xd4)))
         default: throw Failure.invalid
         }
