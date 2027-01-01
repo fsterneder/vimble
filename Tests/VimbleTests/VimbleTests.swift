@@ -603,7 +603,8 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.closeBuffer()
     try await eventually { nvim.buffers.count == 1 }
     nvim.closeBuffer()
-    try await eventually { nvim.buffers.count == 1 && nvim.buffers.first?.path == "" }
+    try await eventually { nvim.buffers.isEmpty }
+    #expect(nvim.running)
     nvim.key("iUnsaved draft<Esc>")
     try await eventually { nvim.buffers.first?.modified == true }
     nvim.closeBuffer()
@@ -614,8 +615,99 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.closeBuffer()
     try await eventually { prompted() }
     nvim.key("n")
-    try await eventually { nvim.buffers.first?.modified == false }
+    try await eventually { nvim.buffers.isEmpty }
     #expect(nvim.running)
+    nvim.closeBuffer()
+    try await eventually { !nvim.running }
+}
+
+@Test @MainActor func placeholderLifecycle() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + " # %.txt")
+    try "Document\n".write(to: file, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let nvim = Neovim()
+    var receivedList = false
+    var grid = Grid()
+    nvim.onFrame = { grid = $0 }
+    nvim.onBuffersChanged = { receivedList = true }
+    nvim.onError = { Issue.record("Unexpected error: \($0)") }
+    try nvim.start(size: GridSize(columns: 90, rows: 24), clean: true)
+    defer { nvim.stop() }
+    try await eventually { nvim.ready && receivedList }
+    #expect(nvim.buffers.isEmpty)
+    // Include a re-open of a path that Neovim already knows about.
+    for _ in 0..<2 {
+        nvim.open([file])
+        try await eventually { nvim.buffers.map(\.name) == [file.lastPathComponent] }
+        nvim.key(":echo 'listed=' . len(getbufinfo({'buflisted': 1}))<CR>")
+        try await eventually { grid.lines.last?.map(\.text).joined().contains("listed=1") == true }
+        nvim.closeBuffer()
+        try await eventually { nvim.buffers.isEmpty }
+        #expect(nvim.running)
+    }
+    nvim.newDocument()
+    try await eventually { nvim.buffers.count == 1 && nvim.buffers.first?.path == "" }
+    let explicit = try #require(nvim.buffers.first)
+    nvim.newDocument()
+    try await eventually { nvim.buffers.count == 2 }
+    nvim.open([file])
+    try await eventually { nvim.buffers.count == 3 && nvim.buffers.first?.name == file.lastPathComponent }
+    #expect(nvim.buffers.contains { $0.id == explicit.id })
+}
+
+@Test @MainActor func placeholderRespectsPluginBuffers() async throws {
+    let nvim = Neovim()
+    var grid = Grid()
+    nvim.onFrame = { grid = $0 }
+    nvim.onError = { Issue.record("Unexpected error: \($0)") }
+    try nvim.start(size: GridSize(columns: 90, rows: 24), clean: true)
+    defer { nvim.stop() }
+    try await eventually { nvim.ready }
+    // A dashboard can claim the startup buffer without changing its text.
+    nvim.key(":setlocal buftype=nofile filetype=dashboard nomodifiable<CR>")
+    nvim.key(":echo 'ready-' . &filetype<CR>")
+    try await eventually { grid.lines.last?.map(\.text).joined().contains("ready-dashboard") == true }
+    nvim.open([URL(fileURLWithPath: #filePath)])
+    try await eventually { nvim.buffers.count == 2 && nvim.buffers.first?.path == #filePath }
+    let dashboard = try #require(nvim.buffers.last)
+    #expect(dashboard.path.isEmpty)
+    nvim.switchBuffer(to: dashboard.id)
+    try await eventually { nvim.buffers.first?.id == dashboard.id }
+}
+
+@Test @MainActor func undoToEmptyRetainsDraft() async throws {
+    let nvim = Neovim()
+    var grid = Grid()
+    nvim.onFrame = { grid = $0 }
+    nvim.onError = { Issue.record("Unexpected error: \($0)") }
+    try nvim.start(size: GridSize(columns: 90, rows: 24), clean: true)
+    defer { nvim.stop() }
+    try await eventually { nvim.ready }
+    nvim.key("iMy draft<Esc>")
+    try await eventually { nvim.buffers.first?.modified == true }
+    let draft = try #require(nvim.buffers.first)
+    nvim.key("u")
+    try await eventually { nvim.buffers.first?.modified == false }
+    nvim.open([URL(fileURLWithPath: #filePath)])
+    try await eventually { nvim.buffers.count == 2 && nvim.buffers.first?.id != draft.id }
+    nvim.switchBuffer(to: draft.id)
+    try await eventually { nvim.buffers.first?.id == draft.id }
+    nvim.key("<C-r>")
+    try await eventually { grid.lines.first?.map(\.text).joined().hasPrefix("My draft") == true }
+}
+
+@Test @MainActor func firstBufferRowCentersFilename() throws {
+    let editor = EditorView()
+    editor.frame.size = NSSize(width: 720, height: 480)
+    let panel = BufferSwitcher(editor: editor)
+    panel.show([.init(id: 1, path: "/Demo.swift", modified: false, current: true)], cycling: false)
+    let view = panel.tableView(NSTableView(), viewFor: nil, row: 0)
+    let cell = try #require(view as? NSTableCellView)
+    let label = try #require(cell.textField)
+    cell.frame = NSRect(x: 0, y: 0, width: 466, height: 32)
+    cell.layoutSubtreeIfNeeded()
+    let center = label.convert(label.bounds, to: cell).midY
+    #expect(abs(center - cell.bounds.midY) <= 0.5)
 }
 
 @Test @MainActor func bufferSearchAndSelection() {

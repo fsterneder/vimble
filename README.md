@@ -1,6 +1,6 @@
 <p align="center"><img src="Resources/vimble.png" alt="" width="112"></p>
 
-# vimble 1.0
+# vimble 1.1.0
 
 vimble is a single-window macOS editor built with Swift and AppKit. It runs your
 installed Neovim with `nvim --embed`, draws the editor in a native view, and
@@ -31,6 +31,11 @@ Choose **Open With → vimble** in Finder, drop files or folders onto the window
 or use the File menu. The first item becomes active. Other files stay in Neovim
 buffers, including unsaved edits.
 
+Starting vimble without a file gives you an empty editor. This placeholder
+stays out of ⌘B and Ctrl+Tab. Opening a file replaces it. Start typing or
+press ⌘N to create an untitled document that stays in the list, even if you
+undo back to empty.
+
 Press **⌘B** to search open buffers by filename or path. The most recently
 used buffers come first. A checkmark marks the current buffer, and a mint dot
 marks unsaved edits. Use ↑ and ↓ to select, Return to switch, or Escape to
@@ -55,13 +60,14 @@ are in the Window menu.
 | ⌘Z / ⇧⌘Z | Undo or redo with Neovim’s undo history |
 | ⌘+ or ⌘= / ⌘− | Increase or decrease the font by one point |
 | ⌘0 | Reset the font to 12 points (or your `guifont` size) |
-| ⌘W | Close the current buffer, confirming unsaved changes |
+| ⌘W | Close the current buffer, or close the window on the untouched placeholder |
 | ⌘Q | Quit vimble, confirming unsaved changes across buffers |
 
 Use `i` to type and Escape to return to Normal mode. Copy and Cut preserve
 your Vim yank registers. Use `:q` to close just the current Neovim split.
-⌘W uses Neovim’s `:confirm bdelete`. Closing the last buffer leaves an empty
-buffer in the window. Close and quit prompts appear inside the editor.
+⌘W uses Neovim’s `:confirm bdelete` for documents. Closing the last document
+returns to the empty editor. Press ⌘W again to close the window and quit.
+Close and quit prompts appear inside the editor.
 vimble remembers the window frame
 and font size (9–32 points) between launches.
 

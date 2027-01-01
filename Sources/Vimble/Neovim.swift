@@ -119,8 +119,10 @@ final class Neovim {
         let process = handle.process
         process.environment = env
         process.executableURL = URL(fileURLWithPath: executable)
+        // Mark only Neovim's initial buffer, before a plugin can replace it.
+        let startup = "let g:vimble = v:true" + (files.isEmpty ? " | let b:vimble_startup = 1" : "")
         // Parallel test instances would otherwise share the swap file for [No Name].
-        process.arguments = ["--embed", "--cmd", "let g:vimble = v:true"]
+        process.arguments = ["--embed", "--cmd", startup]
             + (clean ? ["--clean", "-n"] : []) + ["--"] + files
         if FileManager.default.currentDirectoryPath == "/" {
             process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
@@ -246,10 +248,35 @@ final class Neovim {
     func key(_ keys: String) { send("nvim_input", [.string(keys)]) }
     func paste(_ text: String) { send("nvim_paste", [.string(text), .bool(true), .int(-1)]) }
 
+    // A changed tick survives undoing all the way back to empty. Never infer
+    // that an arbitrary unnamed buffer belongs to vimble from its contents.
+    private static let placeholderHelpers = #"""
+        local api = vim.api
+        local function blank(id)
+          local opts = vim.bo[id]
+          return opts.buflisted and opts.buftype == '' and opts.bufhidden == ''
+            and opts.filetype == '' and opts.modifiable and not opts.readonly and not opts.modified
+            and api.nvim_buf_get_name(id) == '' and api.nvim_buf_line_count(id) == 1
+            and api.nvim_buf_get_lines(id, 0, 1, false)[1] == ''
+        end
+        local function markPlaceholder()
+          if blank(0) and vim.fn.undotree().seq_last == 0 then
+            vim.b.vimble_placeholder = vim.b.changedtick
+          end
+        end
+        local function placeholder(id)
+          local tick = vim.b[id].vimble_placeholder
+          if not tick then return false end
+          if tick == api.nvim_buf_get_changedtick(id) and blank(id) then return true end
+          vim.b[id].vimble_placeholder = nil
+          return false
+        end
+
+        """#
+
     // Keep the title and edited dot in sync even for :edit, :buffer and :write.
     private func observeDocument() {
-        let script = #"""
-        local api = vim.api
+        let script = Self.placeholderHelpers + #"""
         local channel
         for _, ui in ipairs(api.nvim_list_uis()) do
           if api.nvim_get_chan_info(ui.chan).stream == 'stdio' then channel = ui.chan end
@@ -265,7 +292,12 @@ final class Neovim {
             scheduled = false
             local current, rows = api.nvim_get_current_buf(), {}
             for _, b in ipairs(vim.fn.getbufinfo({buflisted=1})) do
-              rows[#rows+1] = {b.bufnr, b.name, b.changed == 1, b.bufnr == current}
+              if not b.variables.vimble_placeholder or not placeholder(b.bufnr) then
+                rows[#rows+1] = {b.bufnr, b.name, b.changed == 1, b.bufnr == current}
+              elseif b.hidden == 1 and #vim.fn.win_findbuf(b.bufnr) == 0 then
+                -- Switching with :hide has succeeded. Never force a deletion.
+                api.nvim_buf_delete(b.bufnr, {force=false})
+              end
             end
             table.sort(rows, function(a, b)
               local x, y = recent[a[1]] or 0, recent[b[1]] or 0
@@ -283,6 +315,7 @@ final class Neovim {
         local lastPath, lastModified
         local function update()
           local path = vim.bo.buftype == '' and api.nvim_buf_get_name(0) or ''
+          if vim.b.vimble_placeholder and not placeholder(0) then queueBuffers() end
           if path ~= lastPath or vim.bo.modified ~= lastModified then
             lastPath, lastModified = path, vim.bo.modified
             vim.rpcnotify(channel, 'vimble_document', path, lastModified)
@@ -292,9 +325,13 @@ final class Neovim {
         local events = {'BufEnter', 'BufFilePost', 'BufReadPost', 'BufWritePost', 'TextChanged', 'TextChangedI', 'TextChangedP'}
         local group = api.nvim_create_augroup('VimbleDocument', {})
         local function start()
+          if vim.b.vimble_startup then
+            vim.b.vimble_startup = nil
+            markPlaceholder()
+          end
           api.nvim_create_autocmd(events, {group = group, callback = update})
           api.nvim_create_autocmd('BufEnter', {group = group, callback = entered})
-          api.nvim_create_autocmd({'BufAdd', 'BufFilePost', 'BufWritePost'}, {group = group, callback = queueBuffers})
+          api.nvim_create_autocmd({'BufAdd', 'BufFilePost', 'BufWritePost', 'BufHidden'}, {group = group, callback = queueBuffers})
           api.nvim_create_autocmd('BufDelete', {group = group, callback = function(event)
             recent[event.buf] = nil
             queueBuffers()
@@ -330,7 +367,12 @@ final class Neovim {
     }
 
     func newDocument() {
-        send("nvim_cmd", [.map(["cmd": .string("enew"), "mods": .map(["hide": .bool(true)])]), .map([:])], id: .open)
+        // :enew can reuse a previous empty document, even an intentional one.
+        let script = #"""
+        local id = vim.api.nvim_create_buf(true, false)
+        vim.api.nvim_cmd({cmd='buffer', args={tostring(id)}, mods={hide=true}}, {})
+        """#
+        send("nvim_exec_lua", [.string(script), .array([])], id: .open)
     }
 
     func switchBuffer(to id: Int) {
@@ -345,7 +387,16 @@ final class Neovim {
 
     func closeBuffer() {
         guard !closing, !pending.values.contains(.closeBuffer) else { return }
-        send("nvim_command", [.string("silent confirm bdelete")], id: .closeBuffer)
+        let script = Self.placeholderHelpers + #"""
+        local last = vim.bo.buflisted and #vim.fn.getbufinfo({buflisted=1}) == 1
+        if last and placeholder(0) and #api.nvim_list_wins() == 1 then
+          vim.cmd('confirm qall')
+          return
+        end
+        vim.cmd('silent confirm bdelete')
+        if last then markPlaceholder() end
+        """#
+        send("nvim_exec_lua", [.string(script), .array([])], id: .closeBuffer)
     }
 
     func save(as choosePath: Bool = false) {

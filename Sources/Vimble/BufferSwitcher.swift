@@ -99,6 +99,7 @@ final class BufferSwitcher: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     func update(_ items: [Neovim.Buffer]) {
         let selection = selectedID
         buffers = items
+        empty.stringValue = items.isEmpty ? "No open buffers" : "No matching buffers"
         folders = Self.folderLabels(for: items)
         filter(search.stringValue, preserving: selection)
     }
@@ -201,13 +202,26 @@ final class BufferSwitcher: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             dot.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Unsaved changes")
             dot.contentTintColor = .systemMint
         }
-        let cell = NSStackView(views: [check, label, dot])
-        cell.alignment = .centerY
-        cell.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
-        check.widthAnchor.constraint(equalToConstant: 16).isActive = true
-        dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        let stack = NSStackView(views: [check, label, dot])
+        stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // A bare stack can shrink to its intrinsic height on the first display.
+        // Let the table size the cell and keep the stack as tall as the row.
+        let cell = NSTableCellView()
+        cell.addSubview(stack)
+        cell.textField = label
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: cell.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: cell.bottomAnchor),
+            check.widthAnchor.constraint(equalToConstant: 16),
+            dot.widthAnchor.constraint(equalToConstant: 8)
+        ])
         return cell
     }
 
