@@ -60,7 +60,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.onExit = { exitInfo = $0 }
     let initial = GridSize(columns: 80, rows: 24)
     try nvim.start(size: initial, clean: true)
-    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    defer { nvim.stop() }
     try await eventually { nvim.ready && grid.size == initial }
     nvim.key("iHello <LT>λ")
     try await eventually { grid.mode == "insert" && grid.lines[0].map(\.text).joined().hasPrefix("Hello <λ") }
@@ -110,7 +110,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.onFrame = { grid = $0 }
     nvim.onError = { errors.append($0) }
     try nvim.start(size: GridSize(columns: 90, rows: 26), clean: true)
-    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    defer { nvim.stop() }
     try await eventually { nvim.ready && grid.size.rows == 26 }
     nvim.key("iDraft")
     try await eventually { modified }
@@ -191,7 +191,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.onCopy = { copied = $0 }
     nvim.onError = { Issue.record("Editing error: \($0)") }
     try nvim.start(size: GridSize(columns: 80, rows: 24), clean: true)
-    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    defer { nvim.stop() }
     try await eventually { nvim.ready && !grid.lines.isEmpty }
     func firstLine() -> String { grid.lines[0].map(\.text).joined().trimmingCharacters(in: .whitespaces) }
     nvim.key("iGrüße")
@@ -236,7 +236,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.onError = { error = $0 }
     nvim.onFrame = { grid = $0 }
     try nvim.start(size: GridSize(columns: 96, rows: 24), files: [original.path], clean: true)
-    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    defer { nvim.stop() }
     try await eventually { active?.lastPathComponent == original.lastPathComponent }
     nvim.key("A edited<Esc>")
     try await eventually { modified }
@@ -276,7 +276,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.onFrame = { grid = $0; view.displayFrame($0) }
     defer { nvim.onFrame = { _ in } }
     try nvim.start(size: GridSize(columns: 90, rows: 26), clean: true)
-    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    defer { nvim.stop() }
     try await eventually { nvim.ready }
     nvim.key("i")
     try await eventually { grid.mode == "insert" }
@@ -325,7 +325,7 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.onFrame = { grid = $0 }
     nvim.onError = { Issue.record("Startup error: \($0)") }
     try nvim.start(size: GridSize(columns: 100, rows: 30), files: [file.path], environment: env)
-    defer { if nvim.running { nvim.key("<Esc>:qa!<CR>") } }
+    defer { nvim.stop() }
     try await eventually { nvim.ready && !grid.lines.isEmpty }
     func line(_ row: Int) -> String { grid.lines[row].map(\.text).joined() }
     try await eventually { line(0).contains("1 Large buffer") }
@@ -502,6 +502,12 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     #expect(openItem != nil && !app.validateMenuItem(openItem!))
     let viewMenu = menu.item(withTitle: "View")?.submenu
     #expect(viewMenu?.item(withTitle: "Actual Size")?.keyEquivalent == "0")
+    #expect(fileMenu?.item(withTitle: "Close Buffer")?.keyEquivalent == "w")
+    let windowMenu = menu.item(withTitle: "Window")?.submenu
+    #expect(windowMenu?.item(withTitle: "Switch Buffer…")?.keyEquivalent == "b")
+    let cycle = windowMenu?.item(withTitle: "Cycle Recent Buffers")
+    #expect(cycle?.keyEquivalent == "\t")
+    #expect(cycle?.keyEquivalentModifierMask == .control)
 }
 
 @Test @MainActor func cquitExitAndBufModifiedSet() async throws {
@@ -556,4 +562,91 @@ private func eventually(at location: SourceLocation = #_sourceLocation, _ condit
     nvim.open([directory])
     try await eventually { grid.lines.contains { $0.map(\.text).joined().contains("note.txt") } }
     #expect(errors.isEmpty)
+}
+
+@Test @MainActor func bufferNavigationAndClose() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let files = ["one.txt", "two.txt", "three.txt"].map { dir.appendingPathComponent($0) }
+    for file in files { try "original\n".write(to: file, atomically: true, encoding: .utf8) }
+    let nvim = Neovim()
+    var grid = Grid()
+    nvim.onFrame = { grid = $0 }
+    nvim.onError = { Issue.record("Unexpected error: \($0)") }
+    try nvim.start(size: GridSize(columns: 90, rows: 24), files: [files[0].path], clean: true)
+    defer { nvim.stop() }
+    func names() -> [String] { nvim.buffers.map(\.name) }
+    func prompted() -> Bool { grid.lines.contains { $0.map(\.text).joined().contains("ancel") } }
+    try await eventually { names() == ["one.txt"] }
+    nvim.key(":set nohidden<CR>A edited<Esc>")
+    try await eventually { nvim.buffers.first?.modified == true }
+    nvim.open([files[1], files[2]])
+    try await eventually { names() == ["two.txt", "one.txt", "three.txt"] }
+    let first = nvim.buffers[1].id
+    #expect(nvim.buffers[1].modified)
+    nvim.key(":b three.txt<CR>")
+    try await eventually { names() == ["three.txt", "two.txt", "one.txt"] }
+    nvim.switchBuffer(to: first)
+    try await eventually { names() == ["one.txt", "three.txt", "two.txt"] && nvim.buffers[0].current }
+    nvim.closeBuffer()
+    try await eventually { prompted() }
+    nvim.key("c")
+    try await eventually { !prompted() }
+    #expect(nvim.buffers.first?.modified == true)
+    #expect(nvim.buffers.first?.id == first)
+    nvim.closeBuffer()
+    try await eventually { prompted() }
+    nvim.key("y")
+    try await eventually { nvim.buffers.count == 2 && !names().contains("one.txt") }
+    #expect(try String(contentsOf: files[0], encoding: .utf8) == "original edited\n")
+    nvim.closeBuffer()
+    try await eventually { nvim.buffers.count == 1 }
+    nvim.closeBuffer()
+    try await eventually { nvim.buffers.count == 1 && nvim.buffers.first?.path == "" }
+    nvim.key("iUnsaved draft<Esc>")
+    try await eventually { nvim.buffers.first?.modified == true }
+    nvim.closeBuffer()
+    try await eventually { prompted() }
+    nvim.key("c")
+    try await eventually { !prompted() }
+    #expect(nvim.buffers.first?.modified == true)
+    nvim.closeBuffer()
+    try await eventually { prompted() }
+    nvim.key("n")
+    try await eventually { nvim.buffers.first?.modified == false }
+    #expect(nvim.running)
+}
+
+@Test @MainActor func bufferSearchAndSelection() {
+    let editor = EditorView()
+    editor.frame.size = NSSize(width: 720, height: 480)
+    let panel = BufferSwitcher(editor: editor)
+    let items = [
+        Neovim.Buffer(id: 3, path: "/Sources/Editor.swift", modified: true, current: true),
+        Neovim.Buffer(id: 1, path: "/Tests/Editor.swift", modified: false, current: false),
+        Neovim.Buffer(id: 7, path: "", modified: true, current: false)
+    ]
+    var selected: Int?
+    #expect(BufferSwitcher.folderLabels(for: items) == [3: "Sources", 1: "Tests"])
+    panel.onFinish = { selected = $0 }
+    panel.show(items, cycling: true)
+    panel.move(by: 1)
+    #expect(panel.selectedID == 1)
+    panel.move(by: 1)
+    #expect(panel.selectedID == 7)
+    panel.move(by: 1)
+    #expect(panel.selectedID == 3)
+    panel.move(by: -1)
+    #expect(panel.selectedID == 7)
+    panel.filter("no match")
+    panel.choose()
+    #expect(selected == nil)
+    panel.filter("tests/EDIT")
+    panel.choose()
+    #expect(selected == 1)
+    panel.filter("untitled")
+    #expect(panel.selectedID == 7)
+    panel.update(Array(items.prefix(2)))
+    #expect(panel.selectedID == 3)
 }

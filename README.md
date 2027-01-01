@@ -29,12 +29,24 @@ before opening a new build. To open a file from the command line, run
 
 Choose **Open With → vimble** in Finder, drop files or folders onto the window,
 or use the File menu. The first item becomes active. Other files stay in Neovim
-buffers, including unsaved edits. Use `:ls`, `:bnext`, and `:bprevious` to navigate.
+buffers, including unsaved edits.
+
+Press **⌘B** to search open buffers by filename or path. The most recently
+used buffers come first. A checkmark marks the current buffer, and a mint dot
+marks unsaved edits. Use ↑ and ↓ to select, Return to switch, or Escape to
+cancel. You can also click a result. The list follows Neovim's listed buffers,
+including files opened with `:edit` or plugins.
+
+Tap **Ctrl+Tab** to return to the last buffer. Hold Control and press Tab
+repeatedly to move further back, then release Control to switch. Both commands
+are in the Window menu.
 
 | Shortcut | Action |
 | --- | --- |
 | ⌘N | Start an untitled buffer in this window |
 | ⌘O | Choose files or folders |
+| ⌘B | Search open buffers |
+| Ctrl+Tab | Cycle through recently used buffers |
 | ⌘S | Write through Neovim, choosing a name for a new file |
 | ⇧⌘S | Save As and continue editing the new file |
 | ⌘A | Select the whole buffer in Visual Line mode |
@@ -43,11 +55,14 @@ buffers, including unsaved edits. Use `:ls`, `:bnext`, and `:bprevious` to navig
 | ⌘Z / ⇧⌘Z | Undo or redo with Neovim’s undo history |
 | ⌘+ or ⌘= / ⌘− | Increase or decrease the font by one point |
 | ⌘0 | Reset the font to 12 points (or your `guifont` size) |
-| ⌘W / ⌘Q | Close the single window and quit after confirming unsaved changes |
+| ⌘W | Close the current buffer, confirming unsaved changes |
+| ⌘Q | Quit vimble, confirming unsaved changes across buffers |
 
 Use `i` to type and Escape to return to Normal mode. Copy and Cut preserve
 your Vim yank registers. Use `:q` to close just the current Neovim split.
-Quit prompts appear inside the editor. vimble remembers the window frame
+⌘W uses Neovim’s `:confirm bdelete`. Closing the last buffer leaves an empty
+buffer in the window. Close and quit prompts appear inside the editor.
+vimble remembers the window frame
 and font size (9–32 points) between launches.
 
 ## Configuration
@@ -77,7 +92,8 @@ Run `make test`. The Makefile locates Swift Testing in the standalone Command
 Line Tools. Tests cover MessagePack decoding and overflow handling, grid
 updates and scrolling, file-drop pasteboard, font preferences, `guifont` and
 `linespace`, key and mouse helpers, menu wiring, text composition, clipboard
-edits, new files, saving, modified-state tracking, and exit/quit handling. Most
+edits, buffer search and switching, closing, new files, saving, modified-state
+tracking, and exit/quit handling. Most
 sessions use `nvim --clean -n`. The large-file test loads a temporary
 configuration, plugins and custom mappings in isolated directories. Normal
 launches respect your Neovim swap and recovery settings.

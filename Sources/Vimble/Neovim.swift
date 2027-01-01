@@ -2,7 +2,17 @@ import Foundation
 
 @MainActor
 final class Neovim {
-    private enum Request { case attach, quit, copy, observe, open, save, saveAs, edit }
+    private enum Request { case attach, quit, copy, observe, open, save, saveAs, edit, closeBuffer }
+    struct Buffer: Equatable {
+        let id: Int
+        let path: String
+        let modified: Bool
+        let current: Bool
+
+        var name: String {
+            path.isEmpty ? "Untitled \(id)" : (path as NSString).lastPathComponent
+        }
+    }
     struct SaveTarget: Equatable {
         let buffer: Int
         let path: String
@@ -73,6 +83,8 @@ final class Neovim {
     private(set) var ready = false
     var onReady: () -> Void = {}
     var onDocument: (URL?, Bool) -> Void = { _, _ in }
+    private(set) var buffers: [Buffer] = []
+    var onBuffersChanged: () -> Void = {}
     var onSavePanel: (SaveTarget) -> Void = { _ in }
     var onFrame: (Grid) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
@@ -204,6 +216,13 @@ final class Neovim {
                           let path = frame[3].fields["path"]?.text {
                     onSavePanel(SaveTarget(buffer: buffer, path: path))
                 }
+            } else if frame.count == 3, frame[0] == .int(2), frame[1] == .string("vimble_buffers") {
+                buffers = frame[2].items.first?.items.compactMap { item in
+                    let row = item.items
+                    guard row.count == 4, let id = row[0].number, let path = row[1].text else { return nil }
+                    return Buffer(id: id, path: path, modified: row[2] == .bool(true), current: row[3] == .bool(true))
+                } ?? []
+                onBuffersChanged()
             } else if frame.count == 3, frame[0] == .int(2), frame[1] == .string("vimble_document") {
                 let args = frame[2].items
                 guard args.count == 2, let path = args[0].text else { continue }
@@ -236,19 +255,52 @@ final class Neovim {
           if api.nvim_get_chan_info(ui.chan).stream == 'stdio' then channel = ui.chan end
         end
         if not channel then error('Cannot find the embedded UI channel') end
+        -- BufDelete runs before removal. Coalesce each burst of events and
+        -- take the snapshot once Neovim has finished changing the list.
+        local recent, sequence, scheduled = {}, 0, false
+        local function queueBuffers()
+          if scheduled then return end
+          scheduled = true
+          vim.schedule(function()
+            scheduled = false
+            local current, rows = api.nvim_get_current_buf(), {}
+            for _, b in ipairs(vim.fn.getbufinfo({buflisted=1})) do
+              rows[#rows+1] = {b.bufnr, b.name, b.changed == 1, b.bufnr == current}
+            end
+            table.sort(rows, function(a, b)
+              local x, y = recent[a[1]] or 0, recent[b[1]] or 0
+              if x == y then return a[1] < b[1] end
+              return x > y
+            end)
+            vim.rpcnotify(channel, 'vimble_buffers', rows)
+          end)
+        end
+        local function entered()
+          sequence = sequence + 1
+          recent[api.nvim_get_current_buf()] = sequence
+          queueBuffers()
+        end
         local lastPath, lastModified
         local function update()
           local path = vim.bo.buftype == '' and api.nvim_buf_get_name(0) or ''
           if path ~= lastPath or vim.bo.modified ~= lastModified then
             lastPath, lastModified = path, vim.bo.modified
             vim.rpcnotify(channel, 'vimble_document', path, lastModified)
+            queueBuffers()
           end
         end
         local events = {'BufEnter', 'BufFilePost', 'BufReadPost', 'BufWritePost', 'TextChanged', 'TextChangedI', 'TextChangedP'}
         local group = api.nvim_create_augroup('VimbleDocument', {})
         local function start()
           api.nvim_create_autocmd(events, {group = group, callback = update})
+          api.nvim_create_autocmd('BufEnter', {group = group, callback = entered})
+          api.nvim_create_autocmd({'BufAdd', 'BufFilePost', 'BufWritePost'}, {group = group, callback = queueBuffers})
+          api.nvim_create_autocmd('BufDelete', {group = group, callback = function(event)
+            recent[event.buf] = nil
+            queueBuffers()
+          end})
           api.nvim_create_autocmd('OptionSet', {group = group, pattern = 'modified', callback = update})
+          entered()
           update()
         end
         if vim.v.vim_did_enter == 1 then start()
@@ -279,6 +331,21 @@ final class Neovim {
 
     func newDocument() {
         send("nvim_cmd", [.map(["cmd": .string("enew"), "mods": .map(["hide": .bool(true)])]), .map([:])], id: .open)
+    }
+
+    func switchBuffer(to id: Int) {
+        let script = #"""
+        local id = ...
+        if vim.fn.buflisted(id) == 1 and id ~= vim.api.nvim_get_current_buf() then
+          vim.api.nvim_cmd({cmd='buffer', args={tostring(id)}, mods={hide=true}}, {})
+        end
+        """#
+        send("nvim_exec_lua", [.string(script), .array([.int(id)])], id: .open)
+    }
+
+    func closeBuffer() {
+        guard !closing, !pending.values.contains(.closeBuffer) else { return }
+        send("nvim_command", [.string("silent confirm bdelete")], id: .closeBuffer)
     }
 
     func save(as choosePath: Bool = false) {

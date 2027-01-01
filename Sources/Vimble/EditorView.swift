@@ -19,6 +19,8 @@ final class EditorView: NSView {
     let nvim = Neovim()
     var onDrop: ([URL]) -> Void = { _ in }
     private var grid = Grid()
+    var foregroundColor: NSColor { NSColor(rgb: grid.foreground) }
+    var backgroundColor: NSColor { NSColor(rgb: grid.background) }
     private let preferences: UserDefaults
     private(set) var font: NSFont
     private var fontFamilyName: String?

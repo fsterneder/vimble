@@ -8,6 +8,48 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     private var finished = false
     private var pendingFiles: [URL] = []
     private var presentingFilePanel = false
+    private var switcher: BufferSwitcher?
+
+    @objc private func showBuffers(_ sender: Any?) {
+        if switcher != nil { dismissSwitcher(); return }
+        presentSwitcher(cycling: false)
+    }
+
+    private func presentSwitcher(cycling: Bool) {
+        let panel = BufferSwitcher(editor: editor)
+        panel.onFinish = { [weak self] id in
+            self?.dismissSwitcher()
+            if let id { self?.editor.nvim.switchBuffer(to: id) }
+        }
+        switcher = panel
+        editor.addSubview(panel)
+        panel.show(editor.nvim.buffers, cycling: cycling)
+    }
+
+    private func dismissSwitcher() {
+        guard let switcher else { return }
+        self.switcher = nil
+        window.makeFirstResponder(editor)
+        switcher.removeFromSuperview()
+    }
+
+    @objc private func cycleBuffers(_ sender: Any?) {
+        if switcher == nil {
+            guard let next = editor.nvim.buffers.first(where: { !$0.current }) else { return }
+            guard sender == nil else {
+                editor.nvim.switchBuffer(to: next.id)
+                return
+            }
+            presentSwitcher(cycling: true)
+            if !editor.nvim.buffers.contains(where: \.current) { return }
+        }
+        switcher?.move(by: 1)
+    }
+
+    @objc private func closeBuffer(_ sender: Any?) {
+        dismissSwitcher()
+        editor.nvim.closeBuffer()
+    }
 
     // Finder may send its first open event before the window even exists.
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -17,6 +59,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     private func openFiles(_ urls: [URL]) {
         pendingFiles.append(contentsOf: urls.filter(\.isFileURL))
         guard let window, editor.nvim.ready, !presentingFilePanel, !pendingFiles.isEmpty else { return }
+        dismissSwitcher()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(editor)
         editor.nvim.open(pendingFiles)
@@ -25,6 +68,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
     @objc private func openDocument(_ sender: Any?) {
         guard window.attachedSheet == nil else { return }
+        dismissSwitcher()
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
@@ -39,6 +83,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
     @objc private func newDocument(_ sender: Any?) {
         guard window.attachedSheet == nil else { return }
+        dismissSwitcher()
         editor.nvim.newDocument()
     }
 
@@ -54,6 +99,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
     private func showSavePanel(for target: Neovim.SaveTarget) {
         guard window.attachedSheet == nil else { return }
+        dismissSwitcher()
         let panel = NSSavePanel()
         if target.path.isEmpty {
             panel.nameFieldStringValue = "Untitled"
@@ -98,6 +144,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         editor.registerForDraggedTypes([.fileURL])
         editor.onDrop = { [weak self] in self?.openFiles($0) }
         window.delegate = self
+        // Keep the MRU order stable while Control is held. Only the final
+        // choice enters a Neovim buffer and runs its BufEnter autocmds.
+        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self, window.isKeyWindow, window.attachedSheet == nil, editor.nvim.ready else { return event }
+            if event.type == .flagsChanged, !event.modifierFlags.contains(.control), switcher?.cycling == true {
+                switcher?.choose()
+            } else if event.type == .keyDown, event.keyCode == 48,
+                      event.modifierFlags.intersection([.command, .control, .option, .shift]) == .control {
+                cycleBuffers(nil)
+                return nil
+            }
+            return event
+        }
         window.center()
         window.setFrameAutosaveName("VimbleEditor")
         window.makeFirstResponder(editor)
@@ -106,6 +165,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
         editor.nvim.onFrame = { [weak self] in self?.editor.displayFrame($0) }
         editor.nvim.onReady = { [weak self] in self?.openFiles([]) }
+        editor.nvim.onBuffersChanged = { [weak self] in
+            guard let self else { return }
+            switcher?.update(editor.nvim.buffers)
+        }
         editor.nvim.onDocument = { [weak self] url, modified in
             guard let window = self?.window else { return }
             window.representedURL = url
@@ -172,6 +235,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(newDocument(_:)), #selector(openDocument(_:)),
+             #selector(showBuffers(_:)), #selector(cycleBuffers(_:)), #selector(closeBuffer(_:)),
              #selector(saveDocument(_:)), #selector(saveDocumentAs(_:)):
             return !presentingFilePanel && window?.attachedSheet == nil && editor.nvim.ready
         default:
@@ -180,6 +244,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     }
 
     private func fail(_ message: String) {
+        dismissSwitcher()
         let alert = NSAlert()
         alert.messageText = "vimble"
         alert.informativeText = message
@@ -198,6 +263,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        dismissSwitcher()
         editor.updateFocus(false)
         editor.nvim.setFocus(false)
     }
@@ -212,6 +278,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if finished || !editor.nvim.running { return .terminateNow }
+        dismissSwitcher()
         window.makeKeyAndOrderFront(nil)
         if editor.nvim.isClosing {
             let alert = NSAlert()
@@ -257,7 +324,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         file.addItem(withTitle: "Save", action: #selector(saveDocument(_:)), keyEquivalent: "s").target = self
         file.addItem(withTitle: "Save As…", action: #selector(saveDocumentAs(_:)), keyEquivalent: "S").target = self
         file.addItem(.separator())
-        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        file.addItem(withTitle: "Close Buffer", action: #selector(closeBuffer(_:)), keyEquivalent: "w").target = self
         let edit = menu("Edit")
         edit.addItem(withTitle: "Undo", action: #selector(EditorView.undo(_:)), keyEquivalent: "z")
         edit.addItem(withTitle: "Redo", action: #selector(EditorView.redo(_:)), keyEquivalent: "Z")
@@ -271,6 +338,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemVa
         view.addItem(withTitle: "Decrease Font Size", action: #selector(EditorView.smaller(_:)), keyEquivalent: "-")
         view.addItem(withTitle: "Actual Size", action: #selector(EditorView.actualSize(_:)), keyEquivalent: "0")
         let window = menu("Window")
+        window.addItem(withTitle: "Switch Buffer…", action: #selector(showBuffers(_:)), keyEquivalent: "b").target = self
+        let cycle = window.addItem(withTitle: "Cycle Recent Buffers", action: #selector(cycleBuffers(_:)), keyEquivalent: "\t")
+        cycle.keyEquivalentModifierMask = .control
+        cycle.target = self
+        window.addItem(.separator())
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         return bar
